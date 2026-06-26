@@ -1,0 +1,10 @@
+<Solution>
+  <Folder Name="/src/">
+    <Project Path="src/VrSeats.Core/VrSeats.Core.csproj" />
+    <Project Path="src/VrSeats.Host/VrSeats.Host.csproj" />
+    <Project Path="src/VrSeats.Probe/VrSeats.Probe.csproj" />
+  </Folder>
+  <Folder Name="/tests/">
+    <Project Path="tests/VrSeats.Core.Tests/VrSeats.Core.Tests.csproj" />
+  </Folder>
+</Solution>
