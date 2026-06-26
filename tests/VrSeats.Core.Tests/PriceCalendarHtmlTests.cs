@@ -44,4 +44,21 @@ public class PriceCalendarHtmlTests
         var html = PriceCalendarHtml.Compose(new PriceCalendar("HKI", "OL"), "Empty");
         Assert.Contains("No priced days", html);
     }
+
+    [Fact]
+    public void Compose_embeds_per_day_trains()
+    {
+        var trains = new Dictionary<DateOnly, IReadOnlyList<PriceCalendarHtml.DayTrain>>
+        {
+            [new DateOnly(2026, 7, 2)] = new[]
+            {
+                new PriceCalendarHtml.DayTrain("12:04→18:30  IC35", 30m),
+                new PriceCalendarHtml.DayTrain("07:12→14:05  IC51", 42m),
+            },
+        };
+        var html = PriceCalendarHtml.Compose(Sample(), "Test", trains);
+        Assert.Contains("IC35", html);
+        Assert.Contains("IC51", html);
+        Assert.Contains("\"2026-07-02\"", html); // keyed in the embedded trains JSON
+    }
 }

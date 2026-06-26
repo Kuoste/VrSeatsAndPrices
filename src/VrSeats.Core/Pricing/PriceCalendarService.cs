@@ -31,12 +31,29 @@ public sealed class PriceCalendarService
         IProgress<DayResult>? progress = null,
         CancellationToken ct = default)
     {
+        var results = await BuildResultsAsync(origin, destination, start, end, scope, filter, progress, ct)
+            .ConfigureAwait(false);
+        var calendar = new PriceCalendar(origin, destination);
+        calendar.Merge(results.Select(r => r.Price));
+        return calendar;
+    }
+
+    /// <summary>
+    /// Like <see cref="BuildAsync"/> but returns the full per-day results (price + the matching
+    /// journey options), so callers can show each day's trains, not just the cheapest price.
+    /// </summary>
+    public async Task<IReadOnlyList<DayResult>> BuildResultsAsync(
+        string origin, string destination, DateOnly start, DateOnly end,
+        JourneyScope scope = JourneyScope.All,
+        Func<JourneyOption, bool>? filter = null,
+        IProgress<DayResult>? progress = null,
+        CancellationToken ct = default)
+    {
         if (end < start) (start, end) = (end, start);
 
         var dates = new List<DateOnly>();
         for (var d = start; d <= end; d = d.AddDays(1)) dates.Add(d);
 
-        var calendar = new PriceCalendar(origin, destination);
         using var gate = new SemaphoreSlim(_maxConcurrency);
         var results = new DayResult[dates.Count];
 
@@ -58,8 +75,6 @@ public sealed class PriceCalendarService
         }).ToArray();
 
         await Task.WhenAll(tasks).ConfigureAwait(false);
-
-        calendar.Merge(results.Where(r => r is not null).Select(r => r.Price));
-        return calendar;
+        return results.Where(r => r is not null).ToList();
     }
 }

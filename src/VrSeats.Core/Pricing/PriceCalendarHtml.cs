@@ -1,5 +1,6 @@
 using System.Globalization;
 using System.Text;
+using System.Text.Json;
 
 namespace VrSeats.Core.Pricing;
 
@@ -10,7 +11,11 @@ namespace VrSeats.Core.Pricing;
 /// </summary>
 public static class PriceCalendarHtml
 {
-    public static string Compose(PriceCalendar cal, string title)
+    /// <summary>One train option on a given day, for the per-day hover list.</summary>
+    public sealed record DayTrain(string Label, decimal Price);
+
+    public static string Compose(PriceCalendar cal, string title,
+        IReadOnlyDictionary<DateOnly, IReadOnlyList<DayTrain>>? dayTrains = null)
     {
         var days = cal.Days.Where(d => d.Available).ToList();
         decimal min = days.Count > 0 ? days.Min(d => d.LowestPrice!.Value) : 0;
@@ -30,8 +35,14 @@ public static class PriceCalendarHtml
                 body.Append(RenderMonth(cal, month, min, max, cheapest?.Date));
         }
 
+        var trainsJson = JsonSerializer.Serialize(
+            (dayTrains ?? new Dictionary<DateOnly, IReadOnlyList<DayTrain>>())
+                .ToDictionary(kv => kv.Key.ToString("yyyy-MM-dd"),
+                              kv => kv.Value.Select(t => new { l = t.Label, p = t.Price })));
+
         return Page(title, body.ToString(),
-            cheapest is null ? "" : $"Cheapest: €{cheapest.LowestPrice:0.00} on {cheapest.Date:ddd d.M.yyyy}");
+            cheapest is null ? "" : $"Cheapest: €{cheapest.LowestPrice:0.00} on {cheapest.Date:ddd d.M.yyyy}",
+            trainsJson);
     }
 
     private static string RenderMonth(PriceCalendar cal, DateOnly month, decimal min, decimal max, DateOnly? cheapest)
@@ -75,7 +86,7 @@ public static class PriceCalendarHtml
 
     private static string Esc(string s) => s.Replace("&", "&amp;").Replace("<", "&lt;").Replace(">", "&gt;");
 
-    private static string Page(string title, string body, string cheapest) => $$"""
+    private static string Page(string title, string body, string cheapest, string trainsJson) => $$"""
 <!doctype html><html><head><meta charset="utf-8"><title>{{Esc(title)}}</title>
 <style>
   body { font-family:'Segoe UI',system-ui,sans-serif; margin:0; background:#f4f5f7; color:#1b2330; }
@@ -96,13 +107,47 @@ public static class PriceCalendarHtml
   .dn { font-size:10px; color:#5a6473; text-align:left; padding:2px 0 0 4px; }
   .pr { font-size:12px; font-weight:600; margin-top:1px; }
   .warn { color:#b06a00; font-size:13px; padding:16px; }
+  #pop { position:absolute; display:none; z-index:50; min-width:210px; max-height:320px; overflow:auto;
+         background:#fff; border:1px solid #cbd2da; border-radius:8px; box-shadow:0 6px 20px rgba(0,0,0,.18);
+         padding:6px 0; font-size:12px; }
+  #pop .ph { font-weight:600; padding:2px 12px 6px; border-bottom:1px solid #eef0f3; margin-bottom:4px; color:#1b2330; }
+  #pop .tr { display:flex; justify-content:space-between; gap:14px; padding:3px 12px; }
+  #pop .tr:hover { background:#f3f6fa; }
+  #pop .tr .p { font-weight:600; color:#5a6473; }
+  #pop .tr.best { background:#e7f6ec; }
+  #pop .tr.best .p { color:#1a7f37; }
+  #pop .none { padding:4px 12px; color:#8a93a3; }
 </style></head>
 <body>
-<header><h1>{{Esc(title)}}</h1><div class="sub">{{Esc(cheapest)}} · click a day to set the date</div></header>
+<header><h1>{{Esc(title)}}</h1><div class="sub">{{Esc(cheapest)}} · hover a day for trains · click to set the date</div></header>
 <main>{{body}}</main>
+<div id="pop"></div>
+<script id="trains" type="application/json">{{trainsJson}}</script>
 <script>
-  for (const td of document.querySelectorAll('td.day[data-date]'))
+  const TRAINS = JSON.parse(document.getElementById('trains').textContent);
+  const pop = document.getElementById('pop');
+  function showPop(td) {
+    const list = TRAINS[td.dataset.date];
+    let html = '<div class="ph">' + td.dataset.date + '</div>';
+    if (!list || !list.length) html += '<div class="none">no trains</div>';
+    else {
+      const min = Math.min(...list.map(x => x.p));
+      html += list.map(x => '<div class="tr' + (x.p === min ? ' best' : '') + '">' +
+        '<span>' + x.l + '</span><span class="p">€' + x.p.toFixed(2) + '</span></div>').join('');
+    }
+    pop.innerHTML = html;
+    pop.style.display = 'block';
+    const r = td.getBoundingClientRect(), pw = pop.offsetWidth;
+    let left = window.scrollX + r.right + 6;
+    if (left + pw > window.scrollX + document.documentElement.clientWidth - 4) left = window.scrollX + r.left - pw - 6;
+    pop.style.left = left + 'px';
+    pop.style.top = (window.scrollY + r.top) + 'px';
+  }
+  for (const td of document.querySelectorAll('td.day[data-date]')) {
+    td.addEventListener('mouseenter', () => showPop(td));
+    td.addEventListener('mouseleave', () => { pop.style.display = 'none'; });
     td.addEventListener('click', () => window.chrome.webview.postMessage(td.dataset.date));
+  }
 </script>
 </body></html>
 """;

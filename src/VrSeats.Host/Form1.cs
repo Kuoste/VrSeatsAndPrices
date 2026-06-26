@@ -182,13 +182,31 @@ public sealed class Form1 : Form
                 var progress = new Progress<VrSeats.Core.Pricing.PriceCalendarService.DayResult>(
                     _ => { done++; if (done % 5 == 0 || done == total) _status.Text = $"Price calendar… {done}/{total} days"; });
                 _status.Text = $"Building price calendar {from}→{to} {start:yyyy-MM-dd}…{end:yyyy-MM-dd}…";
-                var cal = await svc.BuildAsync(from, to, start, end, scope, hasFilter ? filter.AsPredicate() : null, progress);
+                var results = await svc.BuildResultsAsync(from, to, start, end, scope, hasFilter ? filter.AsPredicate() : null, progress);
+
+                var cal = new VrSeats.Core.Pricing.PriceCalendar(from, to);
+                cal.Merge(results.Select(r => r.Price));
+
+                // Per-day train list (cheapest first) for the hover popover.
+                var dayTrains = results
+                    .Where(r => r.Matching.Count > 0)
+                    .ToDictionary(
+                        r => r.Date,
+                        r => (IReadOnlyList<VrSeats.Core.Pricing.PriceCalendarHtml.DayTrain>)r.Matching
+                            .OrderBy(o => o.TotalPrice)
+                            .Select(o =>
+                            {
+                                var leg = o.Legs[0];
+                                string lbl = $"{o.DepartureTime:HH:mm}→{o.ArrivalTime:HH:mm}  {leg.TrainType}{leg.TrainNumber}"
+                                             + (o.Legs.Count > 1 ? "+" : "");
+                                return new VrSeats.Core.Pricing.PriceCalendarHtml.DayTrain(lbl, o.TotalPrice ?? 0m);
+                            }).ToList());
 
                 string fromName = _stations?.NameFor(from) ?? from, toName = _stations?.NameFor(to) ?? to;
                 string title = $"Price calendar — {fromName}→{toName}"
                     + (tlCabins.Checked ? " (night cabins)" : "")
                     + (hasFilter ? $" · dep {Win(depAfter.Text, depBefore.Text)} arr {Win(arrAfter.Text, arrBy.Text)}" : "");
-                var html = VrSeats.Core.Pricing.PriceCalendarHtml.Compose(cal, title);
+                var html = VrSeats.Core.Pricing.PriceCalendarHtml.Compose(cal, title, dayTrains);
                 await PriceCalendarView.ShowAsync(html, title, d =>
                 {
                     _tlDate = d; UpdateDateButton(); _ = RefreshTrainsAsync();
@@ -512,12 +530,32 @@ public sealed class Form1 : Form
                 list.Add(new VrSeats.Core.Pricing.DayPrice(d, price));
             }
             cal.Merge(list);
-            var html = VrSeats.Core.Pricing.PriceCalendarHtml.Compose(cal, "PRICE CALENDAR DEMO — Helsinki→Oulu");
+
+            // Sample per-day trains so the hover popover is exercised.
+            var dayTrains = new Dictionary<DateOnly, IReadOnlyList<VrSeats.Core.Pricing.PriceCalendarHtml.DayTrain>>();
+            foreach (var dp in list.Where(x => x.Available))
+                dayTrains[dp.Date] = new[]
+                {
+                    new VrSeats.Core.Pricing.PriceCalendarHtml.DayTrain("07:12→14:05  IC51", dp.LowestPrice!.Value + 12m),
+                    new VrSeats.Core.Pricing.PriceCalendarHtml.DayTrain("12:04→18:30  IC35", dp.LowestPrice!.Value),
+                    new VrSeats.Core.Pricing.PriceCalendarHtml.DayTrain("22:09→09:14  P273+", dp.LowestPrice!.Value + 6m),
+                };
+            var html = VrSeats.Core.Pricing.PriceCalendarHtml.Compose(cal, "PRICE CALENDAR DEMO — Helsinki→Oulu", dayTrains);
             string dir = Path.Combine(_captureRoot, "pricecal-demo");
             Directory.CreateDirectory(dir);
             string file = Path.Combine(dir, "calendar.html");
             await File.WriteAllTextAsync(file, html);
+
+            var navDone = new TaskCompletionSource();
+            void H(object? s, CoreWebView2NavigationCompletedEventArgs e) { _web.CoreWebView2.NavigationCompleted -= H; navDone.TrySetResult(); }
+            _web.CoreWebView2.NavigationCompleted += H;
             _web.CoreWebView2.Navigate(new Uri(file).AbsoluteUri);
+            await Task.WhenAny(navDone.Task, Task.Delay(8000));
+            await Task.Delay(500);
+            // Pop the hover on a priced day so the train list is visible for inspection.
+            await _web.CoreWebView2.ExecuteScriptAsync(
+                "(function(){var t=document.querySelector('td.day[data-date]');" +
+                "if(t)t.dispatchEvent(new MouseEvent('mouseenter'));})();");
             _status.Text = "price calendar demo rendered.";
         }
         catch (Exception ex) { _status.Text = "pricecaldemo error: " + ex.Message; }
