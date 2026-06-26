@@ -69,19 +69,34 @@ public sealed class Form1 : Form
         // + arrows), choose from the live train list — or pull it all from the vr.fi page.
         var tlMajor = new CheckBox { Text = "Major stops only", Checked = true, AutoSize = true, Anchor = AnchorStyles.Left };
         var tlWagon = new CheckBox { Text = "Wagon map", Checked = true, AutoSize = true, Anchor = AnchorStyles.Left };
+        var btnSwap = new Button { Text = "⇄", Width = 30, Height = 24, Margin = new Padding(2, 3, 2, 3) };
         var btnPrev = new Button { Text = "◀", Width = 30, Height = 24 };
         var btnNext = new Button { Text = "▶", Width = 30, Height = 24 };
         var btnFromVr = new Button { Text = "Use vr.fi selection", Width = 130, Height = 24 };
         var tlBtn = new Button { Text = "Build seat timeline", Width = 130, Height = 24 };
+        // Price-calendar box: its own group with night-cabins toggle + optional dep/arr windows.
+        var tlCabins = new CheckBox { Text = "Night cabins", AutoSize = true, Left = 300, Top = 20 };
+        var btnPrices = new Button { Text = "Build", Width = 96, Height = 24, Left = 418, Top = 15 };
+        TextBox TimeBox(int x, string ph) => new() { Width = 46, Left = x, Top = 16, PlaceholderText = ph };
+        var depAfter = TimeBox(40, "06:00"); var depBefore = TimeBox(98, "23:59");
+        var arrAfter = TimeBox(186, "00:00"); var arrBy = TimeBox(244, "23:00");
+        var priceBox = new GroupBox { Text = "Price calendar", Width = 524, Height = 46, Margin = new Padding(12, 0, 2, 2) };
+        priceBox.Controls.Add(new Label { Text = "Dep", AutoSize = true, Left = 8, Top = 19 });
+        priceBox.Controls.Add(new Label { Text = "–", AutoSize = true, Left = 88, Top = 19 });
+        priceBox.Controls.Add(new Label { Text = "Arr", AutoSize = true, Left = 156, Top = 19 });
+        priceBox.Controls.Add(new Label { Text = "–", AutoSize = true, Left = 234, Top = 19 });
+        priceBox.Controls.AddRange(new Control[] { depAfter, depBefore, arrAfter, arrBy, tlCabins, btnPrices });
 
-        var tlBar = new FlowLayoutPanel { Dock = DockStyle.Top, Height = 40, WrapContents = false, AutoScroll = false, Padding = new Padding(2, 6, 2, 4) };
+        var tlBar = new FlowLayoutPanel { Dock = DockStyle.Top, WrapContents = true, AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink, Padding = new Padding(2, 6, 2, 4) };
         void Lbl(string t) => tlBar.Controls.Add(new Label { Text = t, AutoSize = true, Anchor = AnchorStyles.Left, Margin = new Padding(6, 8, 1, 0) });
         Lbl("From"); tlBar.Controls.Add(_cboFrom);
+        tlBar.Controls.Add(btnSwap);
         Lbl("To"); tlBar.Controls.Add(_cboTo);
         Lbl("Date"); tlBar.Controls.Add(btnPrev); tlBar.Controls.Add(_btnDate); tlBar.Controls.Add(btnNext);
         Lbl("Train"); tlBar.Controls.Add(_cboTrain);
         tlBar.Controls.Add(tlMajor); tlBar.Controls.Add(tlWagon);
         tlBar.Controls.Add(btnFromVr); tlBar.Controls.Add(tlBtn);
+        tlBar.Controls.Add(priceBox);
 
         UpdateDateButton();
         _btnDate.Click += (_, _) => ShowCalendarPopup(_btnDate);
@@ -91,6 +106,13 @@ public sealed class Form1 : Form
         _cboTo.SelectedIndexChanged += async (_, _) => await RefreshTrainsAsync();
         _cboFrom.Leave += async (_, _) => await RefreshTrainsAsync();
         _cboTo.Leave += async (_, _) => await RefreshTrainsAsync();
+        btnSwap.Click += async (_, _) =>
+        {
+            (_cboFrom.Text, _cboTo.Text) = (_cboTo.Text, _cboFrom.Text);
+            await RefreshTrainsAsync();
+        };
+        // When a specific train is chosen, surface its stations at the top of From/To.
+        _cboTrain.SelectedIndexChanged += async (_, _) => { if (!_refreshing) await SetRouteStationsAsync(); };
 
         btnFromVr.Click += async (_, _) =>
         {
@@ -130,6 +152,54 @@ public sealed class Form1 : Form
             finally { tlBtn.Enabled = true; }
         };
 
+        btnPrices.Click += async (_, _) =>
+        {
+            btnPrices.Enabled = false;
+            try
+            {
+                string? from = _stations?.ResolveCode(_cboFrom.Text) ?? Up(_cboFrom.Text);
+                string? to = _stations?.ResolveCode(_cboTo.Text) ?? Up(_cboTo.Text);
+                if (from == null || to == null) { _status.Text = "Pick valid From and To stations."; return; }
+
+                var start = _tlDate;
+                var end = _tlDate.AddMonths(2).AddDays(-1); // ~2 months from the selected date
+                var scope = tlCabins.Checked ? VrSeats.Core.Vr.JourneyScope.OnlyBedCabins : VrSeats.Core.Vr.JourneyScope.All;
+                int total = end.DayNumber - start.DayNumber + 1, done = 0;
+
+                // Optional departure/arrival windows so "cheapest" ignores trains you wouldn't take.
+                var filter = new VrSeats.Core.Vr.ScheduleFilter
+                {
+                    DepartAfter = ParseTimeOrNull(depAfter.Text),
+                    DepartBefore = ParseTimeOrNull(depBefore.Text),
+                    ArriveAfter = ParseTimeOrNull(arrAfter.Text),
+                    ArriveBy = ParseTimeOrNull(arrBy.Text),
+                };
+                bool hasFilter = filter.DepartAfter != null || filter.DepartBefore != null ||
+                                 filter.ArriveAfter != null || filter.ArriveBy != null;
+
+                using var vr = new VrSeats.Core.Vr.VrClient();
+                var svc = new VrSeats.Core.Pricing.PriceCalendarService(vr);
+                var progress = new Progress<VrSeats.Core.Pricing.PriceCalendarService.DayResult>(
+                    _ => { done++; if (done % 5 == 0 || done == total) _status.Text = $"Price calendar… {done}/{total} days"; });
+                _status.Text = $"Building price calendar {from}→{to} {start:yyyy-MM-dd}…{end:yyyy-MM-dd}…";
+                var cal = await svc.BuildAsync(from, to, start, end, scope, hasFilter ? filter.AsPredicate() : null, progress);
+
+                string fromName = _stations?.NameFor(from) ?? from, toName = _stations?.NameFor(to) ?? to;
+                string title = $"Price calendar — {fromName}→{toName}"
+                    + (tlCabins.Checked ? " (night cabins)" : "")
+                    + (hasFilter ? $" · dep {Win(depAfter.Text, depBefore.Text)} arr {Win(arrAfter.Text, arrBy.Text)}" : "");
+                var html = VrSeats.Core.Pricing.PriceCalendarHtml.Compose(cal, title);
+                await PriceCalendarView.ShowAsync(html, title, d =>
+                {
+                    _tlDate = d; UpdateDateButton(); _ = RefreshTrainsAsync();
+                    _status.Text = $"Date set to {_tlDate:ddd d.M.yyyy} from price calendar.";
+                });
+                _status.Text = $"Price calendar ready: {cal.Days.Count(x => x.Available)} priced days.";
+            }
+            catch (Exception ex) { MessageBox.Show(ex.Message, "Price calendar failed"); _status.Text = "price error: " + ex.Message; }
+            finally { btnPrices.Enabled = true; }
+        };
+
         // Right side: capture log + controls.
         var onlyInteresting = new CheckBox { Text = "Interesting only", Checked = true, Dock = DockStyle.Top, Height = 24 };
         onlyInteresting.CheckedChanged += (_, _) => _interestingOnly = onlyInteresting.Checked;
@@ -161,6 +231,10 @@ public sealed class Form1 : Form
 
     private static string? Up(string? s) => string.IsNullOrWhiteSpace(s) ? null : s.Trim().ToUpperInvariant();
 
+    private static TimeOnly? ParseTimeOrNull(string? s) => TimeOnly.TryParse(s, out var t) ? t : null;
+
+    private static string Win(string a, string b) => $"{(string.IsNullOrWhiteSpace(a) ? "·" : a)}–{(string.IsNullOrWhiteSpace(b) ? "·" : b)}";
+
     private void UpdateDateButton() => _btnDate.Text = _tlDate.ToDateTime(TimeOnly.MinValue).ToString("ddd d.M.yyyy", Fi);
 
     /// <summary>Drops a Monday-first month calendar under the date button.</summary>
@@ -190,22 +264,64 @@ public sealed class Form1 : Form
         pop.Show(this);
     }
 
+    private const string StationSep = "──────────";
+
     /// <summary>Loads the station list and seeds the From/To autocomplete combos.</summary>
     private async Task PopulateStationsAsync()
     {
         try
         {
             _stations = await VrSeats.Core.Digitraffic.StationDirectory.LoadAsync();
-            var displays = _stations.Stations.Select(s => s.Display).ToArray();
-            foreach (var cbo in new[] { _cboFrom, _cboTo })
-            {
-                cbo.Items.Clear();
-                cbo.Items.AddRange(displays);
-            }
+            FillStationItems(Array.Empty<string>());
             _cboFrom.Text = _stations.Stations.FirstOrDefault(s => s.ShortCode == "HKI")?.Display ?? "HKI";
             _cboTo.Text = _stations.Stations.FirstOrDefault(s => s.ShortCode == "OL")?.Display ?? "OL";
         }
         catch (Exception ex) { _status.Text = "station list error: " + ex.Message; }
+    }
+
+    /// <summary>Rebuilds the From/To item lists: the given route codes pinned on top, a separator,
+    /// then every station. Preserves whatever the user has typed.</summary>
+    private void FillStationItems(IReadOnlyList<string> routeCodes)
+    {
+        if (_stations == null) return;
+        var routeDisplays = routeCodes
+            .Select(c => _stations.Stations.FirstOrDefault(s => s.ShortCode == c)?.Display ?? c).ToList();
+        var all = _stations.Stations.Select(s => s.Display).ToList();
+        foreach (var cbo in new[] { _cboFrom, _cboTo })
+        {
+            var txt = cbo.Text;
+            cbo.BeginUpdate();
+            cbo.Items.Clear();
+            foreach (var d in routeDisplays) cbo.Items.Add(d);
+            if (routeDisplays.Count > 0) cbo.Items.Add(StationSep);
+            foreach (var d in all) cbo.Items.Add(d);
+            cbo.EndUpdate();
+            cbo.Text = txt;
+        }
+    }
+
+    /// <summary>On train selection, pins that train's stations to the top of From/To. Already-passed
+    /// stops are dropped when the journey is today. Auto-pick restores the plain station list.</summary>
+    private async Task SetRouteStationsAsync()
+    {
+        if ((_cboTrain.SelectedItem as TrainItem) is not { Train.Length: > 0 } item)
+        {
+            FillStationItems(Array.Empty<string>());
+            return;
+        }
+        try
+        {
+            using var dt = new VrSeats.Core.Digitraffic.DigitrafficClient();
+            var stops = await dt.GetCommercialStopTimesAsync(_tlDate, item.Train);
+            bool today = _tlDate == DateOnly.FromDateTime(DateTime.Today);
+            var now = DateTimeOffset.UtcNow;
+            var codes = stops
+                .Where(s => !today || s.Time == null || s.Time.Value.ToUniversalTime() >= now)
+                .Select(s => s.Code).ToList();
+            FillStationItems(codes);
+            _status.Text = $"Train {item.Train}: {codes.Count} upcoming stop(s) pinned to From/To.";
+        }
+        catch (Exception ex) { _status.Text = "route stations error: " + ex.Message; }
     }
 
     private bool _refreshing;
@@ -235,7 +351,8 @@ public sealed class Form1 : Form
             {
                 var leg = o.Legs[0];
                 string price = o.TotalPrice is { } p ? $"  €{p:0.00}" : "";
-                _cboTrain.Items.Add(new TrainItem(leg.TrainNumber, $"{o.DepartureTime:HH:mm}  {leg.TrainType}{leg.TrainNumber}{price}"));
+                _cboTrain.Items.Add(new TrainItem(leg.TrainNumber,
+                    $"{o.DepartureTime:HH:mm}→{o.ArrivalTime:HH:mm}  {leg.TrainType}{leg.TrainNumber}{price}"));
             }
             int sel = 0;
             if (keep != null)
@@ -319,6 +436,8 @@ public sealed class Form1 : Form
             core.NavigationCompleted += async (_, _) => await RunOccupancySelfTest(_args[1], _args[2], _args[3], _args.Length > 4 ? _args[4] : null);
         else if (_args.Length >= 1 && _args[0].Equals("wagonmap", StringComparison.OrdinalIgnoreCase))
             core.NavigationCompleted += async (_, _) => await RunWagonMapSelfTest();
+        else if (_args.Length >= 1 && _args[0].Equals("pricecaldemo", StringComparison.OrdinalIgnoreCase))
+            core.NavigationCompleted += async (_, _) => await RunPriceCalDemo();
 
         Navigate("https://www.vr.fi/junaliput");
     }
@@ -376,6 +495,34 @@ public sealed class Form1 : Form
     /// (cached) EDO floorplans and reports how many seats matched a shape and where the occupancy
     /// strips landed — validating the SVG geometry without running the live, rate-limited sale flow.
     /// </summary>
+    /// <summary>Offline render check for the price calendar: synthetic prices → HTML in the main view.</summary>
+    private async Task RunPriceCalDemo()
+    {
+        if (_selfTestDone) return;
+        _selfTestDone = true;
+        try
+        {
+            var cal = new VrSeats.Core.Pricing.PriceCalendar("HKI", "OL");
+            var start = DateOnly.FromDateTime(DateTime.Today);
+            var list = new List<VrSeats.Core.Pricing.DayPrice>();
+            for (var d = start; d < start.AddMonths(2); d = d.AddDays(1))
+            {
+                decimal? price = (d.DayNumber % 11 == 0) ? null
+                    : 29m + (d.DayNumber % 7) * 6m + (d.DayOfWeek == DayOfWeek.Friday ? 24m : 0m);
+                list.Add(new VrSeats.Core.Pricing.DayPrice(d, price));
+            }
+            cal.Merge(list);
+            var html = VrSeats.Core.Pricing.PriceCalendarHtml.Compose(cal, "PRICE CALENDAR DEMO — Helsinki→Oulu");
+            string dir = Path.Combine(_captureRoot, "pricecal-demo");
+            Directory.CreateDirectory(dir);
+            string file = Path.Combine(dir, "calendar.html");
+            await File.WriteAllTextAsync(file, html);
+            _web.CoreWebView2.Navigate(new Uri(file).AbsoluteUri);
+            _status.Text = "price calendar demo rendered.";
+        }
+        catch (Exception ex) { _status.Text = "pricecaldemo error: " + ex.Message; }
+    }
+
     private async Task RunWagonMapSelfTest()
     {
         if (_selfTestDone) return;
@@ -500,13 +647,30 @@ public sealed class Form1 : Form
         }
 
         // 2) Commercial stops (Digitraffic, read-only open data), sliced to the span.
-        var allStops = await dt.GetCommercialStopsAsync(date, train!);
-        var span = VrSeats.Core.Digitraffic.DigitrafficClient.Slice(allStops, from, to);
+        var stopTimes = await dt.GetCommercialStopTimesAsync(date, train!);
+        var allStops = stopTimes.Select(s => s.Code).ToList();
+        IReadOnlyList<string> span = VrSeats.Core.Digitraffic.DigitrafficClient.Slice(allStops, from, to);
         if (span.Count < 2) throw new InvalidOperationException($"Could not resolve stops {from}->{to} on train {train}.");
         if (majorStopsOnly)
         {
             span = VrSeats.Core.Digitraffic.Stations.CoarsenToMajor(span);
             progress?.Invoke($"Major stops only: {span.Count} of {VrSeats.Core.Digitraffic.DigitrafficClient.Slice(allStops, from, to).Count} stops.");
+        }
+
+        // 2b) If we're riding today, drop stops the train has already passed so the refreshed map
+        //     starts at the next station ahead. (Future dates: nothing has passed.)
+        if (date == DateOnly.FromDateTime(DateTime.Today))
+        {
+            var timeOf = stopTimes.Where(s => s.Time != null)
+                .GroupBy(s => s.Code).ToDictionary(g => g.Key, g => g.Last().Time!.Value.ToUniversalTime());
+            var now = DateTimeOffset.UtcNow;
+            int firstKeep = 0;
+            while (firstKeep < span.Count - 1 && timeOf.TryGetValue(span[firstKeep], out var tt) && tt < now) firstKeep++;
+            if (firstKeep > 0)
+            {
+                span = span.Skip(firstKeep).ToList();
+                progress?.Invoke($"Skipping {firstKeep} passed stop(s); starting at {span[0]}.");
+            }
         }
 
         // 3) Walk the stops in page context, lazily merging unsellable micro-hops. One sale per

@@ -32,6 +32,29 @@ public class WagonMapTests
         Assert.True(free.Bookable);
         Assert.Equal("EXTRA_CLASS_SEAT", free.Info.ProductType);
     }
+
+    private const string CoachSample = """
+    { "data": { "wagonMapData": { "coaches": {
+      "1": { "number": 1, "type": "EDO", "floorCount": 2, "order": 5, "placeList": [] },
+      "7": { "number": 7, "type": "MC2", "floorCount": 1, "order": 1, "placeList": [] }
+    } } } }
+    """;
+
+    [Fact]
+    public void ParseCoaches_reads_type_floorcount_and_order()
+    {
+        var coaches = WagonMap.ParseCoaches(CoachSample);
+        Assert.Equal(2, coaches.Count);
+
+        var edo = coaches.Single(c => c.Number == 1);
+        Assert.Equal("EDO", edo.Type);
+        Assert.Equal(2, edo.FloorCount);
+        Assert.Equal(5, edo.Order);
+
+        var mc2 = coaches.Single(c => c.Number == 7);
+        Assert.Equal("MC2", mc2.Type);
+        Assert.Equal(1, mc2.FloorCount);
+    }
 }
 
 public class OccupancyMatrixTests
@@ -91,5 +114,22 @@ public class OccupancyMatrixTests
         Assert.Empty(m.FreeSeats(0, 1));                       // A taken on seg 0
         Assert.Contains(m.FreeSeats(1, 3), s => s.Key == A);   // free later
         Assert.Empty(m.FreeSeats(1, 3, "EXTRA_CLASS_SEAT"));   // wrong product
+    }
+
+    [Fact]
+    public void SegmentsFor_expands_mask_to_bool_array()
+    {
+        var m = Build();
+        Assert.Equal(new[] { true, false, false }, m.SegmentsFor(A)); // taken only on seg 0
+    }
+
+    [Fact]
+    public void SetCoaches_records_composition_by_number()
+    {
+        var m = Build();
+        m.SetCoaches(new[] { new CoachInfo(1, "EDO", 2, 5), new CoachInfo(7, "MC2", 1, 1) });
+        Assert.Equal(2, m.Coaches.Count);
+        Assert.Equal("EDO", m.Coaches[1].Type);
+        Assert.Equal(1, m.Coaches[7].FloorCount);
     }
 }

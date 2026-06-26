@@ -32,7 +32,8 @@ public sealed class FloorplanStore : IDisposable
     /// </summary>
     public async Task<string?> GetAsync(string type, string deck, CancellationToken ct = default)
     {
-        string name = $"{type}_{deck}";
+        // Double-deck coaches use "{TYPE}_down/up"; single-deck coaches are just "{TYPE}.svg".
+        string name = string.IsNullOrEmpty(deck) ? type : $"{type}_{deck}";
         if (_mem.TryGetValue(name, out var cached)) return cached;
 
         string path = Path.Combine(_cacheDir, name + ".svg");

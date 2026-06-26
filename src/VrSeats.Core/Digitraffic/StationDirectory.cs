@@ -25,8 +25,14 @@ public sealed class StationDirectory
 
     public static async Task<StationDirectory> LoadAsync(CancellationToken ct = default)
     {
-        var dir = new StationDirectory();
         string json = await FetchOrCacheAsync(ct);
+        return FromJson(json);
+    }
+
+    /// <summary>Builds a directory directly from the metadata JSON (no network) — used by tests.</summary>
+    public static StationDirectory FromJson(string json)
+    {
+        var dir = new StationDirectory();
         dir.Index(json);
         return dir;
     }

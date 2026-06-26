@@ -53,6 +53,41 @@ public sealed class DigitrafficClient : IDisposable
         return stops;
     }
 
+    /// <summary>
+    /// Ordered commercial stops with their scheduled times (departure time where available, else
+    /// arrival). Used to drop stops a train has already passed and to list a train's route.
+    /// </summary>
+    public async Task<IReadOnlyList<(string Code, DateTimeOffset? Time)>> GetCommercialStopTimesAsync(
+        DateOnly date, string trainNumber, CancellationToken ct = default)
+    {
+        var url = $"{BaseUrl}trains/{date:yyyy-MM-dd}/{trainNumber}";
+        using var resp = await _http.GetAsync(url, ct).ConfigureAwait(false);
+        if (!resp.IsSuccessStatusCode)
+            throw new HttpRequestException($"Digitraffic {url} -> {(int)resp.StatusCode} {resp.ReasonPhrase}");
+        await using var stream = await resp.Content.ReadAsStreamAsync(ct).ConfigureAwait(false);
+        using var doc = await JsonDocument.ParseAsync(stream, cancellationToken: ct).ConfigureAwait(false);
+
+        var root = doc.RootElement;
+        var stops = new List<(string, DateTimeOffset?)>();
+        if (root.ValueKind != JsonValueKind.Array || root.GetArrayLength() == 0) return stops;
+        if (!root[0].TryGetProperty("timeTableRows", out var rows) || rows.ValueKind != JsonValueKind.Array)
+            return stops;
+
+        foreach (var r in rows.EnumerateArray())
+        {
+            bool commercial = r.TryGetProperty("commercialStop", out var cs) && cs.ValueKind == JsonValueKind.True;
+            if (!commercial) continue;
+            var code = r.TryGetProperty("stationShortCode", out var sc) && sc.ValueKind == JsonValueKind.String ? sc.GetString()! : null;
+            if (code is null) continue;
+            DateTimeOffset? time = r.TryGetProperty("scheduledTime", out var st) && st.ValueKind == JsonValueKind.String &&
+                DateTimeOffset.TryParse(st.GetString(), out var t) ? t : null;
+            // arrival row then departure row share a code; keep the later (departure) time.
+            if (stops.Count > 0 && stops[^1].Item1 == code) stops[^1] = (code, time ?? stops[^1].Item2);
+            else stops.Add((code, time));
+        }
+        return stops;
+    }
+
     /// <summary>The sub-list of stops from <paramref name="from"/> to <paramref name="to"/> inclusive (empty if not found in order).</summary>
     public static IReadOnlyList<string> Slice(IReadOnlyList<string> stops, string from, string to)
     {
