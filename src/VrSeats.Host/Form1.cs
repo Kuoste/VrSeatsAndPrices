@@ -30,9 +30,6 @@ public sealed class Form1 : Form
     private readonly ComboBox _cboTo = new() { Width = 160, DropDownStyle = ComboBoxStyle.DropDown, AutoCompleteMode = AutoCompleteMode.SuggestAppend, AutoCompleteSource = AutoCompleteSource.ListItems };
     private readonly ComboBox _cboTrain = new() { Width = 185, DropDownStyle = ComboBoxStyle.DropDownList };
     private readonly Button _btnDate = new() { Width = 150, Height = 24, TextAlign = ContentAlignment.MiddleCenter };
-    // Latched from the live vr.fi page so "Use vr.fi selection" can read what you picked there.
-    private string? _lastSearchUrl;
-    private string? _lastLegKey;
     private static readonly System.Globalization.CultureInfo Fi = System.Globalization.CultureInfo.GetCultureInfo("fi-FI");
 
     /// <summary>One direct-train entry in the train dropdown (label for display, train number for use).</summary>
@@ -68,12 +65,10 @@ public sealed class Form1 : Form
         // Seat-timeline bar: type station names (autocomplete), pick a date (Monday-first calendar
         // + arrows), choose from the live train list — or pull it all from the vr.fi page.
         var tlMajor = new CheckBox { Text = "Major stops only", Checked = true, AutoSize = true, Anchor = AnchorStyles.Left };
-        var tlWagon = new CheckBox { Text = "Wagon map", Checked = true, AutoSize = true, Anchor = AnchorStyles.Left };
         var btnSwap = new Button { Text = "⇄", Width = 30, Height = 24, Margin = new Padding(2, 3, 2, 3) };
         var btnPrev = new Button { Text = "◀", Width = 30, Height = 24 };
         var btnNext = new Button { Text = "▶", Width = 30, Height = 24 };
-        var btnFromVr = new Button { Text = "Use vr.fi selection", Width = 130, Height = 24 };
-        var tlBtn = new Button { Text = "Build seat timeline", Width = 130, Height = 24 };
+        var tlBtn = new Button { Text = "Build seat map", Width = 120, Height = 24 };
         // Price-calendar box: its own group with night-cabins toggle + optional dep/arr windows.
         var tlCabins = new CheckBox { Text = "Night cabins", AutoSize = true, Left = 300, Top = 20 };
         var btnPrices = new Button { Text = "Build", Width = 96, Height = 24, Left = 418, Top = 15 };
@@ -94,8 +89,7 @@ public sealed class Form1 : Form
         Lbl("To"); tlBar.Controls.Add(_cboTo);
         Lbl("Date"); tlBar.Controls.Add(btnPrev); tlBar.Controls.Add(_btnDate); tlBar.Controls.Add(btnNext);
         Lbl("Train"); tlBar.Controls.Add(_cboTrain);
-        tlBar.Controls.Add(tlMajor); tlBar.Controls.Add(tlWagon);
-        tlBar.Controls.Add(btnFromVr); tlBar.Controls.Add(tlBtn);
+        tlBar.Controls.Add(tlMajor); tlBar.Controls.Add(tlBtn);
         tlBar.Controls.Add(priceBox);
 
         UpdateDateButton();
@@ -114,12 +108,6 @@ public sealed class Form1 : Form
         // When a specific train is chosen, surface its stations at the top of From/To.
         _cboTrain.SelectedIndexChanged += async (_, _) => { if (!_refreshing) await SetRouteStationsAsync(); };
 
-        btnFromVr.Click += async (_, _) =>
-        {
-            if (!ApplyVrSelection()) { _status.Text = "No vr.fi search captured yet — search on the page first."; return; }
-            await RefreshTrainsAsync();
-        };
-
         tlBtn.Click += async (_, _) =>
         {
             tlBtn.Enabled = false;
@@ -134,21 +122,15 @@ public sealed class Form1 : Form
                     msg => BeginInvoke(() => _status.Text = msg), tlMajor.Checked);
                 string fromName = _stations?.NameFor(from) ?? from, toName = _stations?.NameFor(to) ?? to;
                 string title = $"Seat occupancy — {fromName}→{toName} {_tlDate:yyyy-MM-dd}" + (train != null ? $" (train {train})" : "");
-                if (tlWagon.Checked && m.Coaches.Count > 0)
-                {
-                    _status.Text = "Drawing wagon map…";
-                    using var store = new VrSeats.Core.Seats.FloorplanStore();
-                    var names = _stations?.Stations.GroupBy(s => s.ShortCode).ToDictionary(g => g.Key, g => g.First().Name);
-                    var html = await VrSeats.Core.Seats.WagonMapHtml.ComposeAsync(m, store, title, names);
-                    await WagonMapView.ShowAsync(html, title);
-                }
-                else
-                {
-                    new OccupancyView(m, title).Show();
-                }
-                _status.Text = $"Timeline ready: {m.Seats.Count} seats × {m.SegmentCount} segments, {m.Coaches.Count} coaches.";
+
+                _status.Text = "Drawing wagon map…";
+                using var store = new VrSeats.Core.Seats.FloorplanStore();
+                var names = _stations?.Stations.GroupBy(s => s.ShortCode).ToDictionary(g => g.Key, g => g.First().Name);
+                var html = await VrSeats.Core.Seats.WagonMapHtml.ComposeAsync(m, store, title, names);
+                await WagonMapView.ShowAsync(html, title);
+                _status.Text = $"Seat map ready: {m.Seats.Count} seats × {m.SegmentCount} segments, {m.Coaches.Count} coaches.";
             }
-            catch (Exception ex) { MessageBox.Show(ex.Message, "Seat timeline failed"); _status.Text = "timeline error: " + ex.Message; }
+            catch (Exception ex) { MessageBox.Show(ex.Message, "Seat map failed"); _status.Text = "seat map error: " + ex.Message; }
             finally { tlBtn.Enabled = true; }
         };
 
@@ -354,8 +336,7 @@ public sealed class Form1 : Form
         if (from == null || to == null || from == to) return;
 
         _refreshing = true;
-        string? keep = _pendingTrain ?? (_cboTrain.SelectedItem as TrainItem)?.Train;
-        _pendingTrain = null;
+        string? keep = (_cboTrain.SelectedItem as TrainItem)?.Train;
         try
         {
             using var vr = new VrSeats.Core.Vr.VrClient();
@@ -383,45 +364,6 @@ public sealed class Form1 : Form
         catch (Exception ex) { _status.Text = "train list error: " + ex.Message; }
         finally { _refreshing = false; }
     }
-
-    /// <summary>Fills From/To/Date from the most recent vr.fi search captured on the page, and the
-    /// train from the last opened wagon-map legKey. Returns false if nothing has been captured.</summary>
-    private bool ApplyVrSelection()
-    {
-        if (_lastSearchUrl == null) return false;
-        try
-        {
-            int ix = _lastSearchUrl.IndexOf("input=", StringComparison.Ordinal);
-            if (ix < 0) return false;
-            string enc = _lastSearchUrl[(ix + 6)..];
-            int amp = enc.IndexOf('&'); if (amp >= 0) enc = enc[..amp];
-            using var doc = System.Text.Json.JsonDocument.Parse(Uri.UnescapeDataString(enc));
-            var inp = doc.RootElement.GetProperty("0");
-            string from = inp.GetProperty("departureStation").GetString() ?? "";
-            string to = inp.GetProperty("arrivalStation").GetString() ?? "";
-            string date = inp.GetProperty("departureTime").GetString() ?? "";
-
-            if (_stations != null)
-            {
-                _cboFrom.Text = _stations.Stations.FirstOrDefault(s => s.ShortCode == from)?.Display ?? from;
-                _cboTo.Text = _stations.Stations.FirstOrDefault(s => s.ShortCode == to)?.Display ?? to;
-            }
-            else { _cboFrom.Text = from; _cboTo.Text = to; }
-            if (DateOnly.TryParse(date, out var d)) { _tlDate = d; UpdateDateButton(); }
-
-            // legKey "FROM-TO-TRAIN-departISO" → train is the third dash-separated field.
-            if (_lastLegKey != null)
-            {
-                var parts = _lastLegKey.Split('-');
-                if (parts.Length >= 3) _pendingTrain = parts[2];
-            }
-            _status.Text = $"From vr.fi: {from}→{to} {date}" + (_pendingTrain != null ? $" train {_pendingTrain}" : "");
-            return true;
-        }
-        catch (Exception ex) { _status.Text = "vr.fi parse error: " + ex.Message; return false; }
-    }
-
-    private string? _pendingTrain;
 
     private async Task InitWebViewAsync()
     {
@@ -795,9 +737,6 @@ public sealed class Form1 : Form
             var url = e.Request.Uri;
             var method = e.Request.Method;
             var status = e.Response.StatusCode;
-
-            // Latch the live page's selection so "Use vr.fi selection" can replay it.
-            if (url.Contains("journey.searchJourney")) _lastSearchUrl = url;
             var contentType = e.Response.Headers.Contains("content-type")
                 ? e.Response.Headers.GetHeader("content-type")
                 : "";
@@ -828,12 +767,6 @@ public sealed class Form1 : Form
                 }
             }
             catch { /* request body not available */ }
-
-            if (body != null && body.Contains("\"legKey\""))
-            {
-                var mk = System.Text.RegularExpressions.Regex.Match(body, "\"legKey\":\"([^\"]+)\"");
-                if (mk.Success) _lastLegKey = mk.Groups[1].Value;
-            }
 
             bool interesting = CaptureClassifier.Classify(url, body ?? requestBody).Count > 0;
             var rec = _capture!.Add(method, url, status, contentType, body, requestBody);
