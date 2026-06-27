@@ -45,6 +45,7 @@ public sealed class Form1 : Form
     private readonly CheckBox _cabins = new() { Text = "Night cabins", AutoSize = true, Margin = new Padding(3, 6, 12, 3) };
     private readonly CheckBox _plusDay = new() { Text = "Arrive +1 day", AutoSize = true, Margin = new Padding(8, 6, 8, 3) };
     private readonly ComboBox _depAfter = TimeCombo(), _depBefore = TimeCombo(), _arrAfter = TimeCombo(), _arrBy = TimeCombo();
+    private readonly NumericUpDown _monthCount = new() { Minimum = 1, Maximum = 12, Value = 2, Width = 50, Margin = new Padding(2, 3, 8, 3), DecimalPlaces = 0 };
     private IReadOnlyList<VrSeats.Core.Pricing.PriceCalendarService.DayResult>? _priceResults; // raw cache; filtered client-side
     private string _priceFrom = "", _priceTo = "";
     private bool _priceBusy;
@@ -142,6 +143,7 @@ public sealed class Form1 : Form
         priceFilters.Controls.Add(Cap("Dep")); priceFilters.Controls.Add(_depAfter); priceFilters.Controls.Add(Dash()); priceFilters.Controls.Add(_depBefore);
         priceFilters.Controls.Add(Cap("Arr")); priceFilters.Controls.Add(_arrAfter); priceFilters.Controls.Add(Dash()); priceFilters.Controls.Add(_arrBy);
         priceFilters.Controls.Add(_plusDay);
+        priceFilters.Controls.Add(Cap("Months")); priceFilters.Controls.Add(_monthCount);
         priceFilters.Controls.Add(btnPrices);
         var pricePage = new Panel { Dock = DockStyle.Fill };
         pricePage.Controls.Add(_priceWeb);   // fill
@@ -192,6 +194,7 @@ public sealed class Form1 : Form
 
         btnPrices.Click += async (_, _) => await LoadPricesAsync();
         // Night cabins changes the data set → refetch. Time windows are client-side → just re-render.
+        // Month count also requires a refetch but is applied manually via Load prices.
         _cabins.CheckedChanged += async (_, _) => await LoadPricesAsync();
         foreach (var c in new[] { _depAfter, _depBefore, _arrAfter, _arrBy })
             c.SelectedIndexChanged += (_, _) => RenderPriceCalendar();
@@ -400,7 +403,7 @@ public sealed class Form1 : Form
         try
         {
             var start = _tlDate;
-            var end = _tlDate.AddMonths(2).AddDays(-1); // ~2 months from the selected date
+            var end = _tlDate.AddMonths((int)_monthCount.Value).AddDays(-1);
             var scope = _cabins.Checked ? VrSeats.Core.Vr.JourneyScope.OnlyBedCabins : VrSeats.Core.Vr.JourneyScope.All;
             int total = end.DayNumber - start.DayNumber + 1, done = 0;
 
