@@ -20,7 +20,9 @@ public sealed record ScheduleFilter
     /// <summary>Earliest acceptable arrival time of day (inclusive).</summary>
     public TimeOnly? ArriveAfter { get; init; }
 
-    /// <summary>Latest acceptable arrival time of day (inclusive). e.g. 23:00 = don't arrive after 11 PM.</summary>
+    /// <summary>Latest acceptable arrival time of day (inclusive). e.g. 23:00 = don't arrive after 11 PM.
+    /// Compared as wall-clock time; whether a next-day (overnight) arrival counts is governed by
+    /// <see cref="AllowOvernight"/>.</summary>
     public TimeOnly? ArriveBy { get; init; }
 
     /// <summary>Maximum total travel time.</summary>
@@ -36,6 +38,7 @@ public sealed record ScheduleFilter
     {
         var dep = TimeOnly.FromDateTime(o.DepartureTime.DateTime);
         var arr = TimeOnly.FromDateTime(o.ArrivalTime.DateTime);
+        bool overnight = o.ArrivalTime.Date > o.DepartureTime.Date;
 
         if (DepartAfter is { } da && dep < da) return false;
         if (DepartBefore is { } db && dep > db) return false;
@@ -43,8 +46,8 @@ public sealed record ScheduleFilter
         if (ArriveBy is { } ab && arr > ab) return false;
         if (MaxDuration is { } md && o.Duration > md) return false;
         if (DirectOnly && !o.IsDirect) return false;
-
-        bool overnight = o.ArrivalTime.Date > o.DepartureTime.Date;
+        // Overnight (next-day) arrivals are dropped unless explicitly allowed — this is what makes
+        // "arrive by 23:00" exclude a night train that gets in at 07:35 the next morning.
         if (overnight && !AllowOvernight) return false;
 
         return true;

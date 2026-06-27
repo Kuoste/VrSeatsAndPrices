@@ -69,12 +69,13 @@ public static class PriceCalendarHtml
                 double t = max > min ? (double)((p - min) / (max - min)) : 0;
                 int hue = (int)Math.Round(120 * (1 - t)); // 120=green … 0=red
                 string cls = date == cheapest ? "day best" : "day";
-                sb.Append($"<td class='{cls}' style='background:hsl({hue},65%,86%)' data-date='{date:yyyy-MM-dd}' title='{date:ddd d.M.yyyy} — €{p:0.00}'>" +
+                // No title= attribute: the native tooltip would cover the HTML train popover.
+                sb.Append($"<td class='{cls}' style='background:hsl({hue},65%,86%)' data-date='{date:yyyy-MM-dd}'>" +
                           $"<div class='dn'>{day}</div><div class='pr'>€{p:0.##}</div></td>");
             }
             else
             {
-                sb.Append($"<td class='day none' title='{date:ddd d.M.yyyy} — no price'><div class='dn'>{day}</div><div class='pr'>–</div></td>");
+                sb.Append($"<td class='day none'><div class='dn'>{day}</div><div class='pr'>–</div></td>");
             }
 
             if (++col % 7 == 0) sb.Append("</tr><tr>");

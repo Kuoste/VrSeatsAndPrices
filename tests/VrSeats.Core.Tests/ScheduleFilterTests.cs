@@ -32,6 +32,17 @@ public class ScheduleFilterTests
     }
 
     [Fact]
+    public void Overnight_arrival_excluded_unless_plus_one_day_allowed()
+    {
+        // A night train departing 21:02 and arriving 07:35 the NEXT morning.
+        var night = Opt("2026-07-01T21:02:00+03:00", "2026-07-02T07:35:00+03:00");
+        // "Arrive by 23:00", same-day only (default): the overnight train is excluded…
+        Assert.False(new ScheduleFilter { ArriveBy = new TimeOnly(23, 0), AllowOvernight = false }.Matches(night));
+        // …but allowed back in when next-day arrival is permitted (07:35 ≤ 23:00).
+        Assert.True(new ScheduleFilter { ArriveBy = new TimeOnly(23, 0), AllowOvernight = true }.Matches(night));
+    }
+
+    [Fact]
     public void DirectOnly_rejects_multi_leg()
     {
         var f = new ScheduleFilter { DirectOnly = true };
