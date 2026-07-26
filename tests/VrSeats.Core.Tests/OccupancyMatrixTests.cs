@@ -33,6 +33,23 @@ public class WagonMapTests
         Assert.Equal("EXTRA_CLASS_SEAT", free.Info.ProductType);
     }
 
+        [Fact]
+        public void Parses_places_when_coaches_is_array_and_numbers_are_strings()
+        {
+                const string arraySample = """
+                { "data": { "wagonMapData": { "coaches": [
+                    { "number": "3", "placeList": [
+                        { "floor": "2", "number": "45", "position": "WINDOW", "bookable": false, "isBlocked": false, "productType": "ECO_CLASS_SEAT" }
+                    ] }
+                ] } } }
+                """;
+
+                var seats = WagonMap.Parse(arraySample);
+                var s = Assert.Single(seats);
+                Assert.Equal(new SeatKey(3, 2, 45), s.Info.Key);
+                Assert.False(s.Bookable);
+        }
+
     private const string CoachSample = """
     { "data": { "wagonMapData": { "coaches": {
       "1": { "number": 1, "type": "EDO", "floorCount": 2, "order": 5, "placeList": [] },
@@ -54,6 +71,22 @@ public class WagonMapTests
         var mc2 = coaches.Single(c => c.Number == 7);
         Assert.Equal("MC2", mc2.Type);
         Assert.Equal(1, mc2.FloorCount);
+    }
+
+    [Fact]
+    public void ParseCoaches_reads_array_shape_and_string_numbers()
+    {
+        const string arrayCoachSample = """
+        { "data": { "wagonMapData": { "coaches": [
+          { "number": "1", "type": "EDO", "floorCount": "2", "order": "5", "placeList": [] },
+          { "number": 7, "type": "MC2", "floorCount": 1, "order": 1, "placeList": [] }
+        ] } } }
+        """;
+
+        var coaches = WagonMap.ParseCoaches(arrayCoachSample);
+        Assert.Equal(2, coaches.Count);
+        Assert.Contains(coaches, c => c.Number == 1 && c.Type == "EDO" && c.FloorCount == 2 && c.Order == 5);
+        Assert.Contains(coaches, c => c.Number == 7 && c.Type == "MC2" && c.FloorCount == 1 && c.Order == 1);
     }
 }
 

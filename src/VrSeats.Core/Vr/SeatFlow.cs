@@ -11,7 +11,8 @@ namespace VrSeats.Core.Vr;
 /// </summary>
 public static class SeatFlow
 {
-    public const string GetSalesSessionHash = "de03d46f9b88292d246ec39fce81fc99039fe8810956245b645d81a6d68b787f";
+  public const string MessageMarker = "__vrseats";
+    public const string GetSalesSessionHash = "d331e225a43bdafbfdae1822c62f34c5ac620cba9895faa2143445a604949024";
     public const string GetWagonMapDataHash = "3f69db39120b6a64dda257f0bb23481b85f2806ec08fb2b656a469b8178fc461";
     public const string ReleaseSaleHash = "5d70acc00c895743c3fef0ce90bb1c28009d7f81224b7c48e2184bb7a6116ee0";
 
@@ -22,7 +23,7 @@ public static class SeatFlow
     /// </summary>
     public static string BuildScript(string from, string to, string date) => $$"""
 (async () => {
-  const out = { from: "{{from}}", to: "{{to}}", date: "{{date}}" };
+  const out = { __vrseats: true, from: "{{from}}", to: "{{to}}", date: "{{date}}" };
   let saleId = null;
   const gql = async (op, vars, hash) => {
     const r = await fetch("/api/v7", {
@@ -56,14 +57,38 @@ public static class SeatFlow
       saleId = (data && (data.data || data.id || data.saleId || data.sessionId)) || (typeof data === "string" ? data : null);
       out.saleId = saleId;
       if (saleId) {
-        const gss = await gql("getSalesSession", { sessionId: saleId }, "{{SeatFlow.GetSalesSessionHash}}");
-        const legKey = (JSON.stringify(gss.json).match(/"legKey":"([^"]+)"/) || [])[1];
+        const ss = await gql("getSalesSession", { sessionId: saleId }, "{{SeatFlow.GetSalesSessionHash}}");
+        out.sessionStatus = ss.status;
+        const sales = ss && ss.json && ss.json.data && ss.json.data.salesSession;
+        let leg = null;
+        if (sales && Array.isArray(sales.groupJourneys)) {
+          for (const g of sales.groupJourneys) {
+            const pjs = (g && Array.isArray(g.passengerJourneys)) ? g.passengerJourneys : [];
+            for (const pj of pjs) {
+              const legs = (pj && Array.isArray(pj.legs)) ? pj.legs : [];
+              for (const l of legs) {
+                if (!leg) leg = l;
+                if (l && l.departureStation === "{{from}}" && l.arrivalStation === "{{to}}") {
+                  leg = l;
+                  break;
+                }
+              }
+            }
+          }
+        }
+        const legKey = (leg && leg.legKey) || (opt.legs && opt.legs[0] && opt.legs[0].legKey) || null;
+        out.legId = (leg && leg.id) || null;
         out.legKey = legKey;
         const wm = await gql("getWagonMapData", { saleId: saleId, legKey: legKey }, "{{SeatFlow.GetWagonMapDataHash}}");
-        const s = JSON.stringify(wm.json);
         out.wagonStatus = wm.status;
-        out.free = (s.match(/"bookable":true/g) || []).length;
-        out.taken = (s.match(/"bookable":false/g) || []).length;
+        const map = wm && wm.json && wm.json.data && wm.json.data.wagonMapData;
+        if (map && typeof map === "object") {
+          const s = JSON.stringify(map);
+          out.free = (s.match(/"bookable":true/g) || []).length;
+          out.taken = (s.match(/"bookable":false/g) || []).length;
+        } else {
+          out.wagonMapNull = true;
+        }
       }
     }
   } catch (e) { out.error = String(e); }
@@ -86,7 +111,7 @@ public static class SeatFlow
     /// <summary>Page-context search returning direct trains (number + departure) for a route/date.</summary>
     public static string BuildSearchTrainsScript(string from, string to, string date) => $$"""
 (async () => {
-  const out = { from: "{{from}}", to: "{{to}}", trains: [] };
+  const out = { __vrseats: true, from: "{{from}}", to: "{{to}}", trains: [] };
   try {
     const inp = encodeURIComponent(JSON.stringify({ "0": {
       locale: "fi", arrivalStation: "{{to}}", departureStation: "{{from}}", departureTime: "{{date}}",
@@ -107,7 +132,7 @@ public static class SeatFlow
 
     public static string BuildSegmentScript(string from, string to, string date, string trainNumber) => $$"""
 (async () => {
-  const out = { from: "{{from}}", to: "{{to}}", train: "{{trainNumber}}", matched: false };
+  const out = { __vrseats: true, from: "{{from}}", to: "{{to}}", train: "{{trainNumber}}", matched: false };
   let saleId = null;
   const gql = async (op, vars, hash) => {
     const r = await fetch("/api/v7", { method: "POST", headers: { "content-type": "application/json" },
@@ -133,12 +158,34 @@ public static class SeatFlow
       body: JSON.stringify({ "0": { journeyOptionId: opt.id } }) });
     const csj = await cs.json().catch(() => null);
     const data = csj && csj[0] && csj[0].result && csj[0].result.data;
-    saleId = (data && (data.data || data.id)) || null;
+    saleId = (data && (data.data || data.id || data.saleId || data.sessionId)) || (typeof data === "string" ? data : null);
     if (saleId) {
-      const gss = await gql("getSalesSession", { sessionId: saleId }, "{{SeatFlow.GetSalesSessionHash}}");
-      const legKey = (JSON.stringify(gss.json).match(/"legKey":"([^"]+)"/) || [])[1];
+      const ss = await gql("getSalesSession", { sessionId: saleId }, "{{SeatFlow.GetSalesSessionHash}}");
+      out.sessionStatus = ss.status;
+      const sales = ss && ss.json && ss.json.data && ss.json.data.salesSession;
+      let leg = null;
+      if (sales && Array.isArray(sales.groupJourneys)) {
+        for (const g of sales.groupJourneys) {
+          const pjs = (g && Array.isArray(g.passengerJourneys)) ? g.passengerJourneys : [];
+          for (const pj of pjs) {
+            const legs = (pj && Array.isArray(pj.legs)) ? pj.legs : [];
+            for (const l of legs) {
+              if (!leg) leg = l;
+              if (l && l.departureStation === "{{from}}" && l.arrivalStation === "{{to}}") {
+                leg = l;
+                break;
+              }
+            }
+          }
+        }
+      }
+      const legKey = (leg && leg.legKey) || (opt.legs && opt.legs[0] && opt.legs[0].legKey) || null;
+      out.legId = (leg && leg.id) || null;
+      out.legKey = legKey;
       const wm = await gql("getWagonMapData", { saleId: saleId, legKey: legKey }, "{{SeatFlow.GetWagonMapDataHash}}");
-      out.map = wm.json;
+      const map = wm && wm.json && wm.json.data && wm.json.data.wagonMapData;
+      out.wagonStatus = wm.status;
+      if (map && typeof map === "object") out.map = map;
     }
   } catch (e) { out.error = String(e); }
   finally {

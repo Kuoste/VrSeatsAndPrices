@@ -17,6 +17,30 @@ public sealed record SeatStatus(SeatInfo Info, bool Bookable);
 /// <summary>Parses a getWagonMapData GraphQL response into per-seat availability.</summary>
 public static class WagonMap
 {
+    private static bool TryGetInt32(JsonElement obj, string propertyName, out int value)
+    {
+        value = 0;
+        if (!obj.TryGetProperty(propertyName, out var p)) return false;
+        if (p.ValueKind == JsonValueKind.Number) return p.TryGetInt32(out value);
+        if (p.ValueKind == JsonValueKind.String) return int.TryParse(p.GetString(), out value);
+        return false;
+    }
+
+    private static IEnumerable<(string? Key, JsonElement Coach)> EnumerateCoaches(JsonElement coaches)
+    {
+        if (coaches.ValueKind == JsonValueKind.Object)
+        {
+            foreach (var prop in coaches.EnumerateObject())
+                yield return (prop.Name, prop.Value);
+        }
+        else if (coaches.ValueKind == JsonValueKind.Array)
+        {
+            foreach (var coach in coaches.EnumerateArray())
+                if (coach.ValueKind == JsonValueKind.Object)
+                    yield return (null, coach);
+        }
+    }
+
     /// <summary>
     /// Reads coaches[*].placeList[*] → seat statuses. Accepts either the raw GraphQL response
     /// ({ "data": { "wagonMapData": … } }) or the wagonMapData object directly.
@@ -28,24 +52,29 @@ public static class WagonMap
         if (root.TryGetProperty("data", out var d) && d.TryGetProperty("wagonMapData", out var w)) root = w;
         else if (root.TryGetProperty("wagonMapData", out var w2)) root = w2;
 
+        if (root.ValueKind != JsonValueKind.Object)
+            return new List<SeatStatus>();
+
         var result = new List<SeatStatus>();
-        if (!root.TryGetProperty("coaches", out var coaches) || coaches.ValueKind != JsonValueKind.Object)
+        if (!root.TryGetProperty("coaches", out var coaches))
             return result;
 
-        foreach (var coachProp in coaches.EnumerateObject())
+        foreach (var coachNode in EnumerateCoaches(coaches))
         {
-            var coach = coachProp.Value;
-            int coachNumber = coach.TryGetProperty("number", out var cn) && cn.TryGetInt32(out var c) ? c
-                : int.TryParse(coachProp.Name, out var cp) ? cp : 0;
+            var coach = coachNode.Coach;
+            int coachNumber = TryGetInt32(coach, "number", out var c) ? c
+                : coachNode.Key != null && int.TryParse(coachNode.Key, out var cp) ? cp : 0;
 
-            if (!coach.TryGetProperty("placeList", out var places) || places.ValueKind != JsonValueKind.Array)
+            JsonElement places;
+            if (!(coach.TryGetProperty("placeList", out places) || coach.TryGetProperty("places", out places))
+                || places.ValueKind != JsonValueKind.Array)
                 continue;
 
             foreach (var p in places.EnumerateArray())
             {
                 if (p.ValueKind != JsonValueKind.Object) continue;
-                if (!p.TryGetProperty("number", out var num) || !num.TryGetInt32(out var number)) continue;
-                int floor = p.TryGetProperty("floor", out var fl) && fl.TryGetInt32(out var f) ? f : 1;
+                if (!TryGetInt32(p, "number", out var number)) continue;
+                int floor = TryGetInt32(p, "floor", out var f) ? f : 1;
                 bool bookable = p.TryGetProperty("bookable", out var b) && b.ValueKind == JsonValueKind.True;
                 bool blocked = p.TryGetProperty("isBlocked", out var ib) && ib.ValueKind == JsonValueKind.True;
                 string product = p.TryGetProperty("productType", out var pt) && pt.ValueKind == JsonValueKind.String ? pt.GetString()! : "";
@@ -69,18 +98,21 @@ public static class WagonMap
         if (root.TryGetProperty("data", out var d) && d.TryGetProperty("wagonMapData", out var w)) root = w;
         else if (root.TryGetProperty("wagonMapData", out var w2)) root = w2;
 
+        if (root.ValueKind != JsonValueKind.Object)
+            return new List<CoachInfo>();
+
         var result = new List<CoachInfo>();
-        if (!root.TryGetProperty("coaches", out var coaches) || coaches.ValueKind != JsonValueKind.Object)
+        if (!root.TryGetProperty("coaches", out var coaches))
             return result;
 
-        foreach (var coachProp in coaches.EnumerateObject())
+        foreach (var coachNode in EnumerateCoaches(coaches))
         {
-            var coach = coachProp.Value;
-            int number = coach.TryGetProperty("number", out var cn) && cn.TryGetInt32(out var c) ? c
-                : int.TryParse(coachProp.Name, out var cp) ? cp : 0;
+            var coach = coachNode.Coach;
+            int number = TryGetInt32(coach, "number", out var c) ? c
+                : coachNode.Key != null && int.TryParse(coachNode.Key, out var cp) ? cp : 0;
             string type = coach.TryGetProperty("type", out var t) && t.ValueKind == JsonValueKind.String ? t.GetString()! : "";
-            int floors = coach.TryGetProperty("floorCount", out var fc) && fc.TryGetInt32(out var f) ? f : 1;
-            int order = coach.TryGetProperty("order", out var o) && o.TryGetInt32(out var or) ? or : number;
+            int floors = TryGetInt32(coach, "floorCount", out var f) ? f : 1;
+            int order = TryGetInt32(coach, "order", out var or) ? or : number;
             result.Add(new CoachInfo(number, type, floors, order));
         }
         return result;

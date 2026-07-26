@@ -497,7 +497,14 @@ public sealed class Form1 : Form
         core.SourceChanged += (_, _) => BeginInvoke(() => _address.Text = core.Source);
         core.WebMessageReceived += (_, e) =>
         {
-            try { _webMessage?.TrySetResult(e.TryGetWebMessageAsString()); } catch { }
+            try
+            {
+                var msg = e.TryGetWebMessageAsString();
+                // Ignore unrelated page postMessage traffic; consume only our SeatFlow payloads.
+                if (msg.Contains("\"__vrseats\"", StringComparison.Ordinal))
+                    _webMessage?.TrySetResult(msg);
+            }
+            catch { }
         };
 
         // Embedded price-calendar view (own WebView2, shares the same environment). Clicking a day
@@ -721,6 +728,7 @@ public sealed class Form1 : Form
     if (lo && hi) flip = { loNum: lo.n, hiNum: hi.n, biggestOnLeft: hi.cx < lo.cx };
   }
   window.chrome.webview.postMessage(JSON.stringify({
+        __vrseats: true,
     seatsInData: occ.seats.length, decks: document.querySelectorAll('.deck').length,
     strips: strips.length, onSeat, flip }));
 })();

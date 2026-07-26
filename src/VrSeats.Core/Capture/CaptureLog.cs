@@ -11,6 +11,7 @@ namespace VrSeats.Core.Capture;
 public sealed class CaptureLog : IDisposable
 {
     private static readonly JsonSerializerOptions IndexOpts = new() { WriteIndented = false };
+    private static readonly JsonSerializerOptions PrettyOpts = new() { WriteIndented = true };
     private readonly object _gate = new();
     private readonly StreamWriter _index;
     private int _seq;
@@ -64,10 +65,25 @@ public sealed class CaptureLog : IDisposable
 
     private static string TryPretty(string json)
     {
+        if (string.IsNullOrWhiteSpace(json))
+            return json;
+
+        // Avoid expensive parse attempts (and noisy parse exceptions) for obvious non-JSON payloads.
+        var trimmed = json.AsSpan().TrimStart();
+        if (trimmed.IsEmpty)
+            return json;
+        var first = trimmed[0];
+        if (first != '{' && first != '[')
+            return json;
+
         try
         {
-            using var doc = JsonDocument.Parse(json);
-            return JsonSerializer.Serialize(doc.RootElement, new JsonSerializerOptions { WriteIndented = true });
+            using var doc = JsonDocument.Parse(json, new JsonDocumentOptions
+            {
+                AllowTrailingCommas = true,
+                CommentHandling = JsonCommentHandling.Skip,
+            });
+            return JsonSerializer.Serialize(doc.RootElement, PrettyOpts);
         }
         catch { return json; } // not valid JSON after all — keep raw
     }

@@ -77,4 +77,8 @@ dotnet run --project src/VrSeats.Probe -- HKI OL 30 2026-07-01
 dotnet run --project src/VrSeats.Host
 # headless validation of the seat timeline (writes an ASCII chart to the capture folder):
 #   VrSeats.Host occupancy HKI OL 2026-07-16 [TRAIN]
+
+# manual live smoke check for VR seat-map flow (PowerShell):
+# runs occupancy, then verifies latest capture has non-null wagonMapData with seat markers
+powershell -ExecutionPolicy Bypass -File scripts/vr-live-smoke.ps1 -From HKI -To TPE -Date 2026-07-27 -Train 35
 ```
