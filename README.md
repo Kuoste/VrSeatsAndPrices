@@ -10,6 +10,18 @@ A personal trip-planning helper for [vr.fi](https://www.vr.fi) that does what th
 > Personal-use tool. It calls vr.fi's own public-facing endpoints at low volume. Keep it that way:
 > don't run it as a public service or hammer the API.
 
+## License, data sources, and disclaimers
+
+The source code is licensed under the [MIT License](LICENSE). It is provided "as is",
+without warranty; see the license for the full limitation of liability. This license applies
+to this repository's code, not to data or assets obtained from third parties.
+
+- **Finnish railway metadata and timetable data:** Source: [Fintraffic / Digitraffic](https://www.digitraffic.fi/en/), license [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/). The application transforms this data into station lists and train-stop sequences. See Digitraffic's [terms of service and attribution guidelines](https://www.digitraffic.fi/en/terms-of-service).
+- **Journey, price, seat-availability, and floorplan data:** retrieved live from [VR](https://www.vr.fi/). VR owns its data and assets; they are not relicensed by this repository. This is an unofficial, independent project and is not affiliated with, endorsed by, or supported by VR or Fintraffic. Use remains subject to the applicable VR terms and service limits.
+
+Prices, availability, schedules, and seat maps can change at any time. Verify travel and
+purchase details with VR before making a booking.
+
 ## How the data works (the load-bearing findings)
 
 vr.fi is a Next.js SPA behind **AWS WAF**, with two backends:
