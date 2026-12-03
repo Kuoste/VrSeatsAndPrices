@@ -43,8 +43,8 @@ public sealed class OccupancyBuilder
     }
 
     /// <summary>
-    /// Builds the occupancy of <paramref name="train"/> (or, if null, the first direct train of the
-    /// day) from <paramref name="from"/> to <paramref name="to"/>. Returns the train used and the matrix.
+    /// Builds the occupancy of <paramref name="train"/> (or, if null, the day's first direct train
+    /// that isn't sold out) from <paramref name="from"/> to <paramref name="to"/>. Returns the train used and the matrix.
     /// </summary>
     public async Task<(string Train, OccupancyMatrix Matrix)> BuildAsync(
         string from, string to, DateOnly date, string? train = null, bool majorStopsOnly = true,
@@ -87,9 +87,11 @@ public sealed class OccupancyBuilder
     private async Task<string> PickTrainAsync(string from, string to, DateOnly date, CancellationToken ct)
     {
         var options = await _vr.SearchJourneyAsync(from, to, date, ct: ct).ConfigureAwait(false);
-        return options.Where(o => o.IsDirect).OrderBy(o => o.DepartureTime)
-                   .Select(o => o.Legs[0].TrainNumber).FirstOrDefault()
-               ?? throw new InvalidOperationException($"No direct train {from}→{to} on {date:yyyy-MM-dd}.");
+        var directs = options.Where(o => o.IsDirect).OrderBy(o => o.DepartureTime).ToList();
+        if (directs.Count == 0) throw new InvalidOperationException($"No direct train {from}→{to} on {date:yyyy-MM-dd}.");
+        // A sold-out train (vr.fi quotes price 0) has nothing to show but taken seats: skip it.
+        return directs.FirstOrDefault(o => o.Available)?.Legs[0].TrainNumber
+               ?? throw new InvalidOperationException($"Every direct train {from}→{to} on {date:yyyy-MM-dd} is sold out.");
     }
 
     /// <summary>When riding today, drops the stops the train has already left, so the map starts at the next one.</summary>
