@@ -184,12 +184,9 @@ public sealed class Form1 : Form
                 string? from = _stations?.ResolveCode(_cboFrom.Text) ?? Up(_cboFrom.Text);
                 string? to = _stations?.ResolveCode(_cboTo.Text) ?? Up(_cboTo.Text);
                 if (from == null || to == null) { _status.Text = "Pick valid From and To stations."; return; }
-                string? train = SelectedTrain;
-
-                var m = await BuildOccupancyAsync(from, to, _tlDate, train,
-                    msg => BeginInvoke(() => _status.Text = msg), tlMajor.Checked);
+                var (train, m) = await BuildOccupancyAsync(from, to, _tlDate, SelectedTrain, tlMajor.Checked);
                 string fromName = _stations?.NameFor(from) ?? from, toName = _stations?.NameFor(to) ?? to;
-                string title = $"Seat occupancy — {fromName}→{toName} {_tlDate:yyyy-MM-dd}" + (train != null ? $" (train {train})" : "");
+                string title = $"Seat occupancy — {fromName}→{toName} {_tlDate:yyyy-MM-dd} (train {train})";
 
                 _status.Text = "Drawing wagon map…";
                 using var store = new VrSeats.Core.Seats.FloorplanStore();
@@ -618,7 +615,10 @@ public sealed class Form1 : Form
     /// and WebView2 only works on the UI thread, so the call is started there.
     /// </summary>
     private Task<string> PageFetchAsync(string pathAndQuery, CancellationToken ct) =>
-        InvokeRequired ? Invoke(() => PageFetchOnUiAsync(pathAndQuery, ct)) : PageFetchOnUiAsync(pathAndQuery, ct);
+        OnUi(() => PageFetchOnUiAsync(pathAndQuery, ct));
+
+    /// <summary>Starts <paramref name="work"/> on the UI thread (WebView2 only works there).</summary>
+    private Task<T> OnUi<T>(Func<Task<T>> work) => InvokeRequired ? Invoke(work) : work();
 
     /// <summary>The UI-thread part of <see cref="PageFetchAsync"/>. On 401/403 the session is refreshed once and the request retried.</summary>
     private async Task<string> PageFetchOnUiAsync(string pathAndQuery, CancellationToken ct)
@@ -653,13 +653,11 @@ public sealed class Form1 : Form
         try
         {
             _status.Text = $"Seat-flow self-test: {from}->{to} {date}…";
-            var result = await RunWithRetryAsync(VrSeats.Core.Vr.SeatFlow.BuildSegmentScript(from, to, date, train));
-            File.WriteAllText(Path.Combine(_capture!.SessionDir, $"seatflow-{from}-{to}-{date}.json"), result);
-            using var doc = System.Text.Json.JsonDocument.Parse(result);
-            var root = doc.RootElement;
-            string summary = SegmentFailure(root, from, to) ?? (root.TryGetProperty("map", out var map)
-                ? $"train {root.GetProperty("train").GetString()}: " + DescribeSeats(VrSeats.Core.Seats.WagonMap.Parse(map.GetRawText()))
+            var result = await ReadSegmentAsync(from, to, date, train);
+            string summary = result.Failure(from, to) ?? (result.MapJson is { } map
+                ? $"train {result.Train}: " + DescribeSeats(VrSeats.Core.Seats.WagonMap.Parse(map))
                 : "no direct train sold for this pair");
+            File.WriteAllText(Path.Combine(_capture!.SessionDir, $"seatflow-{from}-{to}-{date}.txt"), summary + Environment.NewLine);
             _status.Text = "Seat-flow result: " + summary;
         }
         catch (Exception ex) { _status.Text = "seatflow error: " + ex.Message; }
@@ -675,10 +673,9 @@ public sealed class Form1 : Form
         _selfTestDone = true;
         try
         {
-            var matrix = await BuildOccupancyAsync(from, to, DateOnly.Parse(date), train,
-                msg => BeginInvoke(() => _status.Text = msg));
+            var (used, matrix) = await BuildOccupancyAsync(from, to, DateOnly.Parse(date), train);
             var outFile = Path.Combine(_capture!.SessionDir, $"occupancy-{from}-{to}-{date}.txt");
-            File.WriteAllText(outFile, $"{from}->{to} {date} train {train}\nstops: {string.Join(" ", matrix.Stops)}  ({matrix.Seats.Count} seats)\n\n" + matrix.ToAsciiChart(0));
+            File.WriteAllText(outFile, $"{from}->{to} {date} train {used}\nstops: {string.Join(" ", matrix.Stops)}  ({matrix.Seats.Count} seats)\n\n" + matrix.ToAsciiChart(0));
             _status.Text = $"Occupancy done: {matrix.Seats.Count} seats, {matrix.SegmentCount} segments -> {Path.GetFileName(outFile)}";
         }
         catch (Exception ex)
@@ -836,138 +833,32 @@ async () => {
         }
     }
 
-    /// <summary>
-    /// The multi-leg driver: determine the train's sellable segments, then read each segment's
-    /// wagon map (searchJourney → wagonMap.getWagonMapData, no sales session), folding bookable
-    /// bits into the matrix. Strictly sequential and paced.
-    /// </summary>
-    private async Task<VrSeats.Core.Seats.OccupancyMatrix> BuildOccupancyAsync(
-        string from, string to, DateOnly date, string? train, Action<string>? progress = null, bool majorStopsOnly = true)
+    /// <summary>Builds a train's seat occupancy (see <see cref="VrSeats.Core.Seats.OccupancyBuilder"/>), reporting progress in the status bar.</summary>
+    private async Task<(string Train, VrSeats.Core.Seats.OccupancyMatrix Matrix)> BuildOccupancyAsync(
+        string from, string to, DateOnly date, string? train, bool majorStopsOnly = true)
     {
         using var dt = new VrSeats.Core.Digitraffic.DigitrafficClient();
-        string d = date.ToString("yyyy-MM-dd");
-
-        // 1) Pick the train (one search in the page) if not given.
-        if (string.IsNullOrEmpty(train))
-        {
-            progress?.Invoke("Finding direct trains…");
-            var opts = await PageVr.SearchJourneyAsync(from, to, date);
-            train = opts.Where(o => o.IsDirect).OrderBy(o => o.DepartureTime)
-                        .Select(o => o.Legs[0].TrainNumber).FirstOrDefault()
-                    ?? throw new InvalidOperationException("No direct train found for " + from + "->" + to);
-            progress?.Invoke($"Train {train}.");
-        }
-
-        // 2) Commercial stops (Digitraffic, read-only open data), sliced to the span.
-        var stopTimes = await dt.GetCommercialStopTimesAsync(date, train!);
-        var allStops = stopTimes.Select(s => s.Code).ToList();
-        IReadOnlyList<string> span = VrSeats.Core.Digitraffic.DigitrafficClient.Slice(allStops, from, to);
-        if (span.Count < 2) throw new InvalidOperationException($"Could not resolve stops {from}->{to} on train {train}.");
-        if (majorStopsOnly)
-        {
-            span = VrSeats.Core.Digitraffic.Stations.CoarsenToMajor(span);
-            progress?.Invoke($"Major stops only: {span.Count} of {VrSeats.Core.Digitraffic.DigitrafficClient.Slice(allStops, from, to).Count} stops.");
-        }
-
-        // 2b) If we're riding today, drop stops the train has already passed so the refreshed map
-        //     starts at the next station ahead. (Future dates: nothing has passed.)
-        if (date == DateOnly.FromDateTime(DateTime.Today))
-        {
-            var timeOf = stopTimes.Where(s => s.Time != null)
-                .GroupBy(s => s.Code).ToDictionary(g => g.Key, g => g.Last().Time!.Value.ToUniversalTime());
-            var now = DateTimeOffset.UtcNow;
-            int firstKeep = 0;
-            while (firstKeep < span.Count - 1 && timeOf.TryGetValue(span[firstKeep], out var tt) && tt < now) firstKeep++;
-            if (firstKeep > 0)
-            {
-                span = span.Skip(firstKeep).ToList();
-                progress?.Invoke($"Skipping {firstKeep} passed stop(s); starting at {span[0]}.");
-            }
-        }
-
-        // 3) Walk the stops in page context, lazily merging unsellable micro-hops. One wagon-map
-        //    read per sellable segment, strictly sequential, with polite pacing. Any API failure
-        //    stops the walk at once with vr.fi's answer (no fan-out over the remaining stop pairs).
-        var segments = new List<(string from, string to, IReadOnlyList<VrSeats.Core.Seats.SeatStatus> seats)>();
-        string? coachJson = null; // coach composition (constant across legs) for the wagon map
-        int i = 0;
-        while (i < span.Count - 1)
-        {
-            int j = i + 1;
-            IReadOnlyList<VrSeats.Core.Seats.SeatStatus>? seats = null;
-            for (; j < span.Count; j++)
-            {
-                progress?.Invoke($"Reading {span[i]}→{span[j]} (segment {segments.Count + 1})…");
-                var js = VrSeats.Core.Vr.SeatFlow.BuildSegmentScript(span[i], span[j], d, train!);
-                var resultJson = await RunWithRetryAsync(js);
-                using var doc = System.Text.Json.JsonDocument.Parse(resultJson);
-                var root = doc.RootElement;
-                if (SegmentFailure(root, span[i], span[j]) is { } failure)
-                    throw new InvalidOperationException(failure);
-                if (root.TryGetProperty("map", out var map) && map.ValueKind == System.Text.Json.JsonValueKind.Object)
-                {
-                    seats = VrSeats.Core.Seats.WagonMap.Parse(map.GetRawText());
-                    coachJson ??= map.GetRawText();
-                    break; // sellable: this is the segment [i, j]
-                }
-                await Task.Delay(800); // train not sold for this pair (micro-hop); extend, politely
-            }
-            if (seats == null) { i++; continue; }     // nothing sellable from i; skip a stop
-            segments.Add((span[i], span[j], seats));
-            i = j;
-            await Task.Delay(1000); // polite gap between segments
-        }
-
-        if (segments.Count == 0)
-            throw new InvalidOperationException($"vr.fi doesn't sell train {train} between any of the stops {from}→{to}.");
-
-        // 4) Build the matrix over the sellable boundaries.
-        var kept = new List<string> { segments[0].from };
-        foreach (var seg in segments) kept.Add(seg.to);
-        var matrix = new VrSeats.Core.Seats.OccupancyMatrix(kept);
-        for (int s = 0; s < segments.Count; s++) matrix.ApplySegment(s, segments[s].seats);
-        if (coachJson != null) matrix.SetCoaches(VrSeats.Core.Seats.WagonMap.ParseCoaches(coachJson));
-        return matrix;
-    }
-
-    /// <summary>
-    /// Why a segment script failed, as a message for the user, or null if it succeeded or the
-    /// train simply isn't sold for this pair (matched: false with searchJourney OK).
-    /// </summary>
-    private static string? SegmentFailure(System.Text.Json.JsonElement root, string from, string to)
-    {
-        static string Str(System.Text.Json.JsonElement e, string name) =>
-            e.TryGetProperty(name, out var v) ? (v.ValueKind == System.Text.Json.JsonValueKind.String ? v.GetString() ?? "" : v.ToString()) : "";
-
-        if (root.TryGetProperty("error", out _))
-            return $"Seat map {from}→{to}: the page script failed ({Str(root, "error")}).";
-        if (Str(root, "sjStatus") is var sj && sj != "200")
-            return $"Seat map {from}→{to}: journey search answered HTTP {sj}. {Str(root, "sjError")}".TrimEnd();
-        bool matched = root.TryGetProperty("matched", out var m) && m.ValueKind == System.Text.Json.JsonValueKind.True;
-        if (matched && !root.TryGetProperty("map", out _))
-            return $"Seat map {from}→{to}: vr.fi returned no wagon map for train {Str(root, "train")} " +
-                   $"(HTTP {Str(root, "wagonStatus")}). {Str(root, "wagonError")}".TrimEnd();
-        return null;
+        var builder = new VrSeats.Core.Seats.OccupancyBuilder(PageVr, dt.GetCommercialStopTimesAsync,
+            (f, t, d, tr, _) => ReadSegmentAsync(f, t, d, tr));
+        return await builder.BuildAsync(from, to, date, train, majorStopsOnly, new Progress<string>(m => _status.Text = m));
     }
 
     private static string DescribeSeats(IReadOnlyList<VrSeats.Core.Seats.SeatStatus> seats) =>
         $"{seats.Count} seats, {seats.Count(s => s.Bookable)} free, {seats.Count(s => !s.Bookable)} taken";
 
-    /// <summary>Runs a page-context script; on a 401/403 (stale session or WAF token) refreshes the page once and retries.</summary>
-    private async Task<string> RunWithRetryAsync(string asyncFunction)
-    {
-        var result = await RunPageScriptAsync(asyncFunction);
-        if (NeedsFreshSession(result))
+    /// <summary>
+    /// Reads one segment's wagon map in the vr.fi page. On a 401/403 (stale session or WAF token)
+    /// it refreshes the page once and retries.
+    /// </summary>
+    private Task<VrSeats.Core.Vr.SegmentResult> ReadSegmentAsync(string from, string to, string date, string? train) =>
+        OnUi(async () =>
         {
+            var script = VrSeats.Core.Vr.SeatFlow.BuildSegmentScript(from, to, date, train);
+            var result = VrSeats.Core.Vr.SegmentResult.Parse(await RunPageScriptAsync(script));
+            if (!result.NeedsFreshSession) return result;
             await ClearSessionAndReloadAsync();
-            result = await RunPageScriptAsync(asyncFunction);
-        }
-        return result;
-    }
-
-    private static bool NeedsFreshSession(string resultJson) =>
-        resultJson.Contains("\"sjStatus\":401") || resultJson.Contains("\"sjStatus\":403") ||
-        resultJson.Contains("\"wagonStatus\":401") || resultJson.Contains("\"wagonStatus\":403");
+            return VrSeats.Core.Vr.SegmentResult.Parse(await RunPageScriptAsync(script));
+        });
 
     /// <summary>
     /// Clears cookies and reloads vr.fi, which re-mints the session and the WAF token (a stale
