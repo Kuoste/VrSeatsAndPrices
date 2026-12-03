@@ -2,12 +2,13 @@ param(
     [string]$From = "HKI",
     [string]$To = "TPE",
     [string]$Date = (Get-Date).AddDays(14).ToString("yyyy-MM-dd"),
-    [string]$Train = ""   # empty = first direct train of the day
+    [string]$Train = "",  # empty = first direct train of the day
+    [string]$Configuration = "Debug"
 )
 
-# Manual live check of the seat-map flow: runs the occupancy self-test, then verifies in the
-# newest capture that wagonMap.getWagonMapData answered with seat data and that no sales session
-# was created. The host window stays open after the run; close it to let this script finish.
+# Manual live check of the seat-map flow: runs the occupancy self-test (the host closes itself when
+# done), then verifies in the newest capture that wagonMap.getWagonMapData answered with seat data
+# and that no sales session was created.
 
 $ErrorActionPreference = "Stop"
 
@@ -30,15 +31,19 @@ if (Test-Path $captureRoot) {
 $hostArgs = @("occupancy", $From, $To, $Date)
 if ($Train) { $hostArgs += $Train }
 Write-Host "Running occupancy smoke: $From -> $To on $Date train $(if ($Train) { $Train } else { '(auto)' })"
-& dotnet run --project $hostProject -- @hostArgs
-if ($LASTEXITCODE -ne 0) {
-    Write-Error "Occupancy command failed with exit code $LASTEXITCODE"
-    exit $LASTEXITCODE
-}
+& dotnet run --project $hostProject -c $Configuration -- @hostArgs
+$hostExit = $LASTEXITCODE
 
 $latest = Get-ChildItem $captureRoot -Directory -Filter "capture-*" |
     Sort-Object LastWriteTime -Descending |
     Select-Object -First 1
+
+if ($hostExit -ne 0) {
+    $errorFile = if ($latest) { Join-Path $latest.FullName "occupancy-error.txt" }
+    if ($errorFile -and (Test-Path $errorFile)) { Get-Content $errorFile -TotalCount 5 | Write-Host }
+    Write-Error "Occupancy command failed with exit code $hostExit"
+    exit $hostExit
+}
 
 if (-not $latest) {
     Write-Error "No capture directory found under $captureRoot"
