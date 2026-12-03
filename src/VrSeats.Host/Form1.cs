@@ -373,17 +373,20 @@ public sealed class Form1 : Form
                 var leg = o.Legs[0];
                 var d = o.Duration;
                 string dur = d.Hours > 0 ? $"{d.Hours} h {d.Minutes} min" : $"{d.Minutes} min";
-                string price = o.TotalPrice is { } p ? $"€{p:0.00}" : "";
+                string price = o.Available ? $"€{o.TotalPrice:0.00}" : "sold out"; // vr.fi quotes 0 for a full train
                 int idx = _trainGrid.Rows.Add($"{o.DepartureTime:HH:mm}", $"{o.ArrivalTime:HH:mm}", dur,
                     $"{leg.TrainType}{leg.TrainNumber}", price);
                 _trainGrid.Rows[idx].Tag = leg.TrainNumber;
+                if (!o.Available) _trainGrid.Rows[idx].DefaultCellStyle.ForeColor = SystemColors.GrayText;
                 if (leg.TrainNumber == keep) selRow = idx;
             }
 
             _trainGrid.ClearSelection();
             _trainGrid.Rows[selRow].Selected = true;
             _trainGrid.CurrentCell = _trainGrid.Rows[selRow].Cells[0];
-            _status.Text = $"{directs.Count} direct train(s) {from}→{to} on {_tlDate:yyyy-MM-dd}.";
+            int soldOut = directs.Count(o => !o.Available);
+            _status.Text = $"{directs.Count} direct train(s) {from}→{to} on {_tlDate:yyyy-MM-dd}" +
+                           (soldOut > 0 ? $", {soldOut} sold out." : ".");
         }
         catch (Exception ex) { _status.Text = "train list error: " + ex.Message; }
         finally

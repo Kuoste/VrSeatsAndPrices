@@ -130,35 +130,44 @@ public sealed class OccupancyBuilderTests
         Assert.Contains("doesn't run", ex.Message);
     }
 
-    [Fact]
-    public async Task Without_a_train_picks_the_first_direct_departure()
+    private static object Option(string time, int price, params string[] trains) => new
     {
-        static object Option(string id, string time, int price, params string[] trains) => new
-        {
-            id, departureStation = "HKI", arrivalStation = "TPE",
-            departureTime = $"2026-12-15T{time}:00.000+02:00", arrivalTime = $"2026-12-15T{time}:00.000+02:00",
-            totalPrice = price,
-            legs = trains.Select(t => new { trainNumber = t, trainType = "IC", departureStation = "HKI", arrivalStation = "TPE" }),
-        };
-        var search = JsonSerializer.Serialize(new[]
-        {
-            new { result = new { data = new { status = "success", options = new[]
-            {
-                Option("a", "07:00", 1900, "21"),
-                Option("b", "05:00", 1500, "9705", "35"), // a change: not direct
-                Option("c", "06:00", 2100, "35"),
-            } } } },
-        });
+        id = time, departureStation = "HKI", arrivalStation = "TPE",
+        departureTime = $"2026-12-15T{time}:00.000+02:00", arrivalTime = $"2026-12-15T{time}:00.000+02:00",
+        totalPrice = price,
+        legs = trains.Select(t => new { trainNumber = t, trainType = "IC", departureStation = "HKI", arrivalStation = "TPE" }),
+    };
+
+    private static VrClient Search(params object[] options) => new((_, _) => Task.FromResult(JsonSerializer.Serialize(
+        new[] { new { result = new { data = new { status = "success", options } } } })));
+
+    [Fact]
+    public async Task Without_a_train_picks_the_first_direct_departure_that_isnt_sold_out()
+    {
         string? stopsFor = null;
         var builder = Builder(
             (_, train, _) => { stopsFor = train; return Task.FromResult<IReadOnlyList<(string, DateTimeOffset?)>>([("HKI", null), ("TPE", null)]); },
             Reader([], new() { ["HKI-TPE"] = Sold(Map((1, true))) }),
-            new VrClient((_, _) => Task.FromResult(search)));
+            Search(
+                Option("07:00", 1900, "21"),
+                Option("05:00", 1500, "9705", "35"), // a change: not direct
+                Option("05:30", 0, "33"),            // sold out
+                Option("06:00", 2100, "35")));
 
         var (train, _) = await builder.BuildAsync("HKI", "TPE", Future);
 
         Assert.Equal("35", train);
         Assert.Equal("35", stopsFor);
+    }
+
+    [Fact]
+    public async Task Says_so_when_every_direct_train_is_sold_out()
+    {
+        var builder = Builder(Stops(), Reader([], new()), Search(Option("06:00", 0, "35"), Option("07:00", 0, "21")));
+
+        var ex = await Assert.ThrowsAsync<InvalidOperationException>(() => builder.BuildAsync("HKI", "TPE", Future));
+
+        Assert.Contains("sold out", ex.Message);
     }
 }
 
