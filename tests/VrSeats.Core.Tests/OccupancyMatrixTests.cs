@@ -5,88 +5,47 @@ namespace VrSeats.Core.Tests;
 
 public class WagonMapTests
 {
+    // result.data of wagonMap.getWagonMapData: { coaches: [...], commercialTrains: [...] }
     private const string Sample = """
-    { "data": { "wagonMapData": { "coaches": {
-      "1": { "number": 1, "placeList": [
-        { "floor": 2, "number": 66, "position": "AISLE",  "bookable": true,  "isBlocked": false, "productType": "ECO_CLASS_SEAT" },
-        { "floor": 2, "number": 65, "position": "WINDOW", "bookable": false, "isBlocked": false, "productType": "ECO_CLASS_SEAT" }
-      ] },
-      "2": { "number": 2, "placeList": [
-        { "floor": 1, "number": 10, "position": "WINDOW", "bookable": true,  "isBlocked": false, "productType": "EXTRA_CLASS_SEAT" }
-      ] }
-    } } } }
-    """;
+{"coaches":[{"number":3,"placeType":"SEAT","order":1,"bookable":true,"type":"EDO","floorCount":2,
+  "services":[],"servicesUp":[],"servicesDown":[],
+  "placeList":[
+    {"floor":1,"logicalSection":1,"number":11,"position":"WINDOW","type":"SEAT","bookable":true,"services":[],"productType":"ECO_CLASS_SEAT"},
+    {"floor":2,"logicalSection":2,"number":75,"position":"AISLE","type":"SEAT","bookable":false,"services":[]}]},
+  {"number":7,"order":0,"type":"MC2","floorCount":1,"placeList":[]}],
+ "commercialTrains":[{"trainNumber":"21","start":1,"end":3}]}
+""";
 
     [Fact]
     public void Parses_places_with_coach_floor_number_and_bookable()
     {
-        var seats = WagonMap.Parse(Sample);
-        Assert.Equal(3, seats.Count);
+        var seats = WagonMap.Parse(Sample).Seats;
 
-        var taken = seats.Single(s => s.Info.Key == new SeatKey(1, 2, 65));
-        Assert.False(taken.Bookable);
-        Assert.Equal("ECO_CLASS_SEAT", taken.Info.ProductType);
-        Assert.Equal("WINDOW", taken.Info.Position);
-
-        var free = seats.Single(s => s.Info.Key == new SeatKey(2, 1, 10));
+        Assert.Equal(2, seats.Count);
+        var free = seats.Single(s => s.Info.Key == new SeatKey(3, 1, 11));
         Assert.True(free.Bookable);
-        Assert.Equal("EXTRA_CLASS_SEAT", free.Info.ProductType);
-    }
-
-        [Fact]
-        public void Parses_places_when_coaches_is_array_and_numbers_are_strings()
-        {
-                const string arraySample = """
-                { "data": { "wagonMapData": { "coaches": [
-                    { "number": "3", "placeList": [
-                        { "floor": "2", "number": "45", "position": "WINDOW", "bookable": false, "isBlocked": false, "productType": "ECO_CLASS_SEAT" }
-                    ] }
-                ] } } }
-                """;
-
-                var seats = WagonMap.Parse(arraySample);
-                var s = Assert.Single(seats);
-                Assert.Equal(new SeatKey(3, 2, 45), s.Info.Key);
-                Assert.False(s.Bookable);
-        }
-
-    private const string CoachSample = """
-    { "data": { "wagonMapData": { "coaches": {
-      "1": { "number": 1, "type": "EDO", "floorCount": 2, "order": 5, "placeList": [] },
-      "7": { "number": 7, "type": "MC2", "floorCount": 1, "order": 1, "placeList": [] }
-    } } } }
-    """;
-
-    [Fact]
-    public void ParseCoaches_reads_type_floorcount_and_order()
-    {
-        var coaches = WagonMap.ParseCoaches(CoachSample);
-        Assert.Equal(2, coaches.Count);
-
-        var edo = coaches.Single(c => c.Number == 1);
-        Assert.Equal("EDO", edo.Type);
-        Assert.Equal(2, edo.FloorCount);
-        Assert.Equal(5, edo.Order);
-
-        var mc2 = coaches.Single(c => c.Number == 7);
-        Assert.Equal("MC2", mc2.Type);
-        Assert.Equal(1, mc2.FloorCount);
+        Assert.Equal("WINDOW", free.Info.Position);
+        Assert.Equal("ECO_CLASS_SEAT", free.Info.ProductType);
+        Assert.False(seats.Single(s => s.Info.Key == new SeatKey(3, 2, 75)).Bookable);
     }
 
     [Fact]
-    public void ParseCoaches_reads_array_shape_and_string_numbers()
+    public void Parses_coach_type_floor_count_and_order()
     {
-        const string arrayCoachSample = """
-        { "data": { "wagonMapData": { "coaches": [
-          { "number": "1", "type": "EDO", "floorCount": "2", "order": "5", "placeList": [] },
-          { "number": 7, "type": "MC2", "floorCount": 1, "order": 1, "placeList": [] }
-        ] } } }
-        """;
+        var coaches = WagonMap.Parse(Sample).Coaches;
 
-        var coaches = WagonMap.ParseCoaches(arrayCoachSample);
-        Assert.Equal(2, coaches.Count);
-        Assert.Contains(coaches, c => c.Number == 1 && c.Type == "EDO" && c.FloorCount == 2 && c.Order == 5);
-        Assert.Contains(coaches, c => c.Number == 7 && c.Type == "MC2" && c.FloorCount == 1 && c.Order == 1);
+        Assert.Equal([new CoachInfo(3, "EDO", 2, 1), new CoachInfo(7, "MC2", 1, 0)], coaches);
+    }
+
+    [Theory]
+    [InlineData("[]")]
+    [InlineData("{}")]
+    [InlineData("""{"coaches":{}}""")]
+    public void Returns_nothing_for_other_shapes(string json)
+    {
+        var map = WagonMap.Parse(json);
+        Assert.Empty(map.Coaches);
+        Assert.Empty(map.Seats);
     }
 }
 
@@ -99,7 +58,7 @@ public class OccupancyMatrixTests
     private static OccupancyMatrix Build()
     {
         var m = new OccupancyMatrix(Stops);
-        var info = new SeatInfo(A, "ECO_CLASS_SEAT", "WINDOW", false);
+        var info = new SeatInfo(A, "ECO_CLASS_SEAT", "WINDOW");
         // Seat A: taken on segment HKI->TPE only (someone rides the first leg).
         m.ApplySegment(0, new[] { new SeatStatus(info, Bookable: false) });
         m.ApplySegment(1, new[] { new SeatStatus(info, Bookable: true) });

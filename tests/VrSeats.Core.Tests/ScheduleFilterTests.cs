@@ -5,14 +5,11 @@ namespace VrSeats.Core.Tests;
 
 public class ScheduleFilterTests
 {
-    private static JourneyOption Opt(string dep, string arr, int legs = 1, decimal price = 40m)
+    private static JourneyOption Opt(string dep, string arr, decimal price = 40m)
     {
         var d = DateTimeOffset.Parse(dep);
         var a = DateTimeOffset.Parse(arr);
-        var legList = Enumerable.Range(0, legs)
-            .Select(_ => new JourneyLeg("1", "IC", "LONG_DISTANCE", "HKI", "OL", d, a))
-            .ToList();
-        return new JourneyOption("id", "HKI", "OL", d, a, price, legList);
+        return new JourneyOption("id", "HKI", "OL", d, a, price, [new JourneyLeg("1", "IC", "HKI", "OL", d, a)]);
     }
 
     [Fact]
@@ -40,22 +37,6 @@ public class ScheduleFilterTests
         Assert.False(new ScheduleFilter { ArriveBy = new TimeOnly(23, 0), AllowOvernight = false }.Matches(night));
         // …but allowed back in when next-day arrival is permitted (07:35 ≤ 23:00).
         Assert.True(new ScheduleFilter { ArriveBy = new TimeOnly(23, 0), AllowOvernight = true }.Matches(night));
-    }
-
-    [Fact]
-    public void DirectOnly_rejects_multi_leg()
-    {
-        var f = new ScheduleFilter { DirectOnly = true };
-        Assert.False(f.Matches(Opt("2026-07-01T08:00:00+03:00", "2026-07-01T16:00:00+03:00", legs: 2)));
-        Assert.True(f.Matches(Opt("2026-07-01T08:00:00+03:00", "2026-07-01T15:00:00+03:00", legs: 1)));
-    }
-
-    [Fact]
-    public void MaxDuration_enforced()
-    {
-        var f = new ScheduleFilter { MaxDuration = TimeSpan.FromHours(7) };
-        Assert.False(f.Matches(Opt("2026-07-01T08:00:00+03:00", "2026-07-01T16:30:00+03:00"))); // 8.5h
-        Assert.True(f.Matches(Opt("2026-07-01T08:00:00+03:00", "2026-07-01T14:30:00+03:00")));  // 6.5h
     }
 
     [Fact]

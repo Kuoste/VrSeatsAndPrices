@@ -75,8 +75,12 @@ public sealed class OccupancyBuilder
             throw new InvalidOperationException($"vr.fi doesn't sell train {train} between any of the stops {from}→{to}.");
 
         var matrix = new OccupancyMatrix([segments[0].From, .. segments.Select(s => s.To)]);
-        for (int s = 0; s < segments.Count; s++) matrix.ApplySegment(s, WagonMap.Parse(segments[s].MapJson));
-        matrix.SetCoaches(WagonMap.ParseCoaches(segments[0].MapJson)); // composition is constant across legs
+        for (int s = 0; s < segments.Count; s++)
+        {
+            var map = WagonMap.Parse(segments[s].MapJson);
+            if (s == 0) matrix.SetCoaches(map.Coaches); // composition is constant across legs
+            matrix.ApplySegment(s, map.Seats);
+        }
         return (train, matrix);
     }
 

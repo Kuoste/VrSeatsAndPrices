@@ -7,12 +7,11 @@ namespace VrSeats.Core.Vr;
 /// Thin client over vr.fi's tRPC endpoint (the same one the website calls). journey.searchJourney
 /// returns schedule + cheapest price + legs for a single date. Personal-use tool: keep volume low.
 ///
-/// Since late 2026 vr.fi's firewall (AWS WAF) rejects searchJourney unless the request carries the
-/// WAF token a real browser page earns, so a bare HttpClient gets HTTP 403. The host app therefore
-/// passes a <see cref="Fetcher"/> that runs the request inside its vr.fi WebView page; the
-/// HttpClient transport remains for tools without a browser, and fails with a clear message.
+/// vr.fi's firewall (AWS WAF) rejects searchJourney unless the request carries the WAF token a real
+/// browser page earns, so the transport is a <see cref="Fetcher"/>: in the host, a fetch() run inside
+/// its vr.fi WebView page.
 /// </summary>
-public sealed class VrClient : IDisposable
+public sealed class VrClient
 {
     public const string Origin = "https://www.vr.fi";
     public const string TrpcPath = "/api/trpc/";
@@ -25,29 +24,10 @@ public sealed class VrClient : IDisposable
 
     private static readonly JsonSerializerOptions JsonOpts = new(JsonSerializerDefaults.Web);
     private readonly Fetcher _fetch;
-    private readonly HttpClient? _http;
-    private readonly bool _ownsHttp;
 
     // A stable passenger key is fine; vr.fi only uses it to correlate within a request.
     private static readonly string PassengerKey = Guid.NewGuid().ToString();
 
-    /// <summary>Direct HTTPS transport. vr.fi's firewall now blocks searchJourney from it (HTTP 403).</summary>
-    public VrClient(HttpClient? http = null)
-    {
-        _ownsHttp = http is null;
-        _http = http ?? new HttpClient();
-        if (_http.DefaultRequestHeaders.UserAgent.Count == 0)
-        {
-            _http.DefaultRequestHeaders.TryAddWithoutValidation("User-Agent",
-                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/149.0.0.0 Safari/537.36");
-            _http.DefaultRequestHeaders.TryAddWithoutValidation("Accept", "application/json");
-            _http.DefaultRequestHeaders.TryAddWithoutValidation("Accept-Language", "fi-FI");
-            _http.DefaultRequestHeaders.TryAddWithoutValidation("Referer", "https://www.vr.fi/");
-        }
-        _fetch = HttpFetchAsync;
-    }
-
-    /// <summary>Custom transport, e.g. a fetch() run inside a vr.fi browser page.</summary>
     public VrClient(Fetcher fetch) => _fetch = fetch ?? throw new ArgumentNullException(nameof(fetch));
 
     /// <summary>Search bookable options for one date. Returns empty if vr.fi reports no offers.</summary>
@@ -87,14 +67,6 @@ public sealed class VrClient : IDisposable
         return list;
     }
 
-    private async Task<string> HttpFetchAsync(string pathAndQuery, CancellationToken ct)
-    {
-        using var resp = await _http!.GetAsync(Origin + pathAndQuery, ct).ConfigureAwait(false);
-        var body = await resp.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
-        if (!resp.IsSuccessStatusCode) throw VrHttpException.From((int)resp.StatusCode, body);
-        return body;
-    }
-
     private static JourneyOption ParseOption(JsonElement o)
     {
         var legs = new List<JourneyLeg>();
@@ -104,7 +76,6 @@ public sealed class VrClient : IDisposable
                 legs.Add(new JourneyLeg(
                     Str(l, "trainNumber"),
                     Str(l, "trainType"),
-                    Str(l, "type"),
                     Str(l, "departureStation"),
                     Str(l, "arrivalStation"),
                     Time(l, "departureTime"),
@@ -155,37 +126,21 @@ public sealed class VrClient : IDisposable
     /// <summary>vr.fi prices are integer cents; convert to euros, or null if absent.</summary>
     private static decimal? Cents(JsonElement e, string name) =>
         e.TryGetProperty(name, out var v) && v.ValueKind == JsonValueKind.Number ? v.GetInt32() / 100m : null;
-
-    public void Dispose()
-    {
-        if (_ownsHttp) _http?.Dispose();
-    }
 }
 
-/// <summary>vr.fi answered with a non-success status. <see cref="BlockedByFirewall"/> marks an AWS WAF block.</summary>
-public sealed class VrHttpException : HttpRequestException
+/// <summary>vr.fi answered with a non-success status.</summary>
+public sealed class VrHttpException(int status, string message)
+    : HttpRequestException(message, null, status > 0 ? (HttpStatusCode)status : null)
 {
-    public int Status { get; }
-    public bool BlockedByFirewall { get; }
-
-    public VrHttpException(int status, string message, bool blockedByFirewall = false)
-        : base(message, null, status > 0 ? (HttpStatusCode)status : null)
-    {
-        Status = status;
-        BlockedByFirewall = blockedByFirewall;
-    }
+    public int Status { get; } = status;
 
     /// <summary>Builds the exception from a status and response body, recognising CloudFront/WAF blocks.</summary>
     public static VrHttpException From(int status, string? body)
     {
         body ??= "";
-        bool waf = status == 403 &&
-                   (body.Contains("Request blocked", StringComparison.OrdinalIgnoreCase) ||
-                    body.Contains("cloudfront", StringComparison.OrdinalIgnoreCase));
-        if (waf)
-            return new VrHttpException(status,
-                "vr.fi's firewall (AWS WAF) blocked the request (HTTP 403). The request has to run inside " +
-                "the app's vr.fi browser page, which holds the WAF token.", blockedByFirewall: true);
+        if (status == 403 && (body.Contains("Request blocked", StringComparison.OrdinalIgnoreCase) ||
+                              body.Contains("cloudfront", StringComparison.OrdinalIgnoreCase)))
+            return new VrHttpException(status, "vr.fi's firewall (AWS WAF) blocked the request (HTTP 403).");
 
         var snippet = body.Length > 200 ? body[..200] + "…" : body;
         return new VrHttpException(status, $"vr.fi answered HTTP {status}" + (snippet.Length > 0 ? ": " + snippet : "."));

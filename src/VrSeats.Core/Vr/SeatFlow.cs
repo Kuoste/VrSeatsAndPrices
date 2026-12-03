@@ -97,7 +97,6 @@ async () => {
   let wm = null;
   try { wm = JSON.parse(text); } catch (e) { }
   let map = wm && wm[0] && wm[0].result && wm[0].result.data;
-  if (map && !map.coaches && map.data && map.data.coaches) map = map.data;
   if (wmResp.ok && map && typeof map === "object" && Array.isArray(map.coaches)) out.map = map;
   else out.wagonError = text.slice(0, 300);
   return out;

@@ -20,7 +20,7 @@ public sealed class VrClientTests
     public async Task SearchJourneyAsync_goes_through_the_fetcher_and_parses_options()
     {
         string? requested = null;
-        using var client = new VrClient((path, _) => { requested = path; return Task.FromResult(SampleSearch); });
+        var client = new VrClient((path, _) => { requested = path; return Task.FromResult(SampleSearch); });
 
         var options = await client.SearchJourneyAsync("HKI", "TPE", new DateOnly(2026, 12, 24));
 
@@ -60,7 +60,6 @@ public sealed class VrClientTests
 
         var ex = VrHttpException.From(403, blockPage);
 
-        Assert.True(ex.BlockedByFirewall);
         Assert.Equal(403, ex.Status);
         Assert.Contains("firewall", ex.Message);
     }
@@ -70,31 +69,7 @@ public sealed class VrClientTests
     {
         var ex = VrHttpException.From(500, "{\"error\":\"boom\"}");
 
-        Assert.False(ex.BlockedByFirewall);
         Assert.Contains("HTTP 500", ex.Message);
         Assert.Contains("boom", ex.Message);
-    }
-
-    [Fact]
-    public void WagonMap_parses_the_trpc_wagon_map_shape()
-    {
-        // result.data of wagonMap.getWagonMapData: { coaches: [...], commercialTrains: [...] }
-        const string map = """
-{"coaches":[{"number":3,"placeType":"SEAT","order":1,"bookable":true,"type":"EDO","floorCount":2,
-  "services":[],"servicesUp":[],"servicesDown":[],
-  "placeList":[
-    {"floor":1,"logicalSection":1,"number":11,"position":"WINDOW","type":"SEAT","bookable":true,"services":[],"productType":"ECO_CLASS_SEAT"},
-    {"floor":2,"logicalSection":2,"number":75,"position":"AISLE","type":"SEAT","bookable":false,"services":[]}]}],
- "commercialTrains":[{"trainNumber":"21","start":1,"end":3}]}
-""";
-
-        var seats = WagonMap.Parse(map);
-        Assert.Equal(2, seats.Count);
-        Assert.Contains(seats, s => s.Info.Key == new SeatKey(3, 1, 11) && s.Bookable && s.Info.Position == "WINDOW");
-        Assert.Contains(seats, s => s.Info.Key == new SeatKey(3, 2, 75) && !s.Bookable);
-
-        var coach = Assert.Single(WagonMap.ParseCoaches(map));
-        Assert.Equal("EDO", coach.Type);
-        Assert.Equal(2, coach.FloorCount);
     }
 }
