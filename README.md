@@ -103,10 +103,13 @@ also the runtime data path for journey searches.
 #   Date: Monday-first calendar popup + ◀ ▶ day arrows (shows weekday).
 #   Train: live direct-train dropdown, refreshed on date/route change (keeps your pick if it still runs).
 dotnet run --project src/VrSeats.Host
-# headless validation of the seat timeline (writes an ASCII chart to the capture folder):
-#   VrSeats.Host occupancy HKI OL 2026-07-16 [TRAIN]
+# Checks from the command line. These three close the app when done (exit code 1 on failure):
+#   VrSeats.Host occupancy HKI OL 2026-07-16 [TRAIN]   # seat timeline -> ASCII chart in the capture folder
+#   VrSeats.Host seatflow HKI TPE 2026-07-16 [TRAIN]   # one segment's wagon map -> one-line summary
+#   VrSeats.Host wagonmap                              # offline wagon-map render check
+# and these stay open: `pricecaldemo` (offline price-calendar render), `pricetab [FROM TO]`.
 
-# manual live smoke check for VR seat-map flow (PowerShell; close the app window when it's done):
+# manual live smoke check for VR seat-map flow (PowerShell, unattended):
 # runs occupancy, then verifies the latest capture has wagon maps with free seats and no sales.* calls
 powershell -ExecutionPolicy Bypass -File scripts/vr-live-smoke.ps1 -From HKI -To TPE   # date: 2 weeks ahead
 ```

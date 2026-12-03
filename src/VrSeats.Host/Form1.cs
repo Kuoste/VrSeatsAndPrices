@@ -538,29 +538,53 @@ public sealed class Form1 : Form
 
         _status.Text = $"Ready. Capturing to: {_capture.SessionDir}";
 
-        // CLI self-tests: `VrSeats.Host seatflow FROM TO yyyy-MM-dd [TRAIN]`
-        //                 `VrSeats.Host occupancy FROM TO yyyy-MM-dd [TRAIN]`
-        // The offline render checks (wagonmap, pricecaldemo) take over the browser with a local
-        // page, so they skip the initial train list (which needs the vr.fi page).
-        bool offlineSelfTest = false;
-        if (_args.Length >= 4 && _args[0].Equals("seatflow", StringComparison.OrdinalIgnoreCase))
-            core.NavigationCompleted += async (_, _) => await RunSeatFlowSelfTest(_args[1], _args[2], _args[3], _args.Length > 4 ? _args[4] : null);
-        else if (_args.Length >= 4 && _args[0].Equals("occupancy", StringComparison.OrdinalIgnoreCase))
-            core.NavigationCompleted += async (_, _) => await RunOccupancySelfTest(_args[1], _args[2], _args[3], _args.Length > 4 ? _args[4] : null);
-        else if (_args.Length >= 1 && _args[0].Equals("wagonmap", StringComparison.OrdinalIgnoreCase))
-            { offlineSelfTest = true; core.NavigationCompleted += async (_, _) => await RunWagonMapSelfTest(); }
-        else if (_args.Length >= 1 && _args[0].Equals("pricecaldemo", StringComparison.OrdinalIgnoreCase))
-            { offlineSelfTest = true; core.NavigationCompleted += async (_, _) => await RunPriceCalDemo(); }
+        // Command-line modes:
+        //   seatflow FROM TO yyyy-MM-dd [TRAIN]   one segment's wagon map -> seatflow-*.txt
+        //   occupancy FROM TO yyyy-MM-dd [TRAIN]  the whole seat timeline -> occupancy-*.txt
+        //   wagonmap                              offline wagon-map render check
+        //   pricecaldemo                          offline price-calendar render (stays open)
+        //   pricetab [FROM TO]                    loads the price tab (stays open)
+        // seatflow, occupancy and wagonmap close the app when done, with exit code 1 on failure.
+        var mode = _args.Length > 0 ? _args[0].ToLowerInvariant() : "";
+        if (mode is "seatflow" or "occupancy" && _args.Length < 4) mode = "";
+        string? Arg(int i) => i < _args.Length ? _args[i] : null;
 
-        // Load vr.fi first: the train list and prices are fetched inside this page.
-        Navigate(VrHome);
+        // The train list, prices and seat maps are all fetched inside the vr.fi page; the offline
+        // checks never load it. Filling the station boxes refreshes the train list (a vr.fi search),
+        // so only the interactive modes do that.
+        if (mode is not ("wagonmap" or "pricecaldemo")) Navigate(VrHome);
+        if (mode is "" or "pricetab") await PopulateStationsAsync();
 
-        // Seed station autocomplete (Digitraffic) + the initial train list (vr.fi page).
-        await PopulateStationsAsync();
-        if (!offlineSelfTest) await RefreshTrainsAsync();
+        switch (mode)
+        {
+            case "seatflow":
+                ExitWith(await RunSeatFlowSelfTest(_args[1], _args[2], _args[3], Arg(4)));
+                break;
+            case "occupancy":
+                ExitWith(await RunOccupancySelfTest(_args[1], _args[2], _args[3], Arg(4)));
+                break;
+            case "wagonmap":
+                ExitWith(await RunWagonMapSelfTest());
+                break;
+            case "pricecaldemo":
+                await RunPriceCalDemo();
+                break;
+            case "pricetab":
+                _tabs!.SelectedIndex = 1;
+                if (_args.Length >= 3) { _cboFrom.Text = _args[1]; _cboTo.Text = _args[2]; }
+                await LoadPricesAsync();
+                break;
+            default:
+                await RefreshTrainsAsync();
+                break;
+        }
+    }
 
-        if (_args.Length >= 1 && _args[0].Equals("pricetab", StringComparison.OrdinalIgnoreCase))
-            { _tabs!.SelectedIndex = 1; if (_args.Length >= 3) { _cboFrom.Text = _args[1]; _cboTo.Text = _args[2]; } await LoadPricesAsync(); }
+    /// <summary>Ends a command-line run: closes the app with exit code 0 or 1.</summary>
+    private void ExitWith(bool ok)
+    {
+        Environment.ExitCode = ok ? 0 : 1;
+        Close();
     }
 
     private static bool IsVrPage(string? url) =>
@@ -642,57 +666,48 @@ public sealed class Form1 : Form
         }
     }
 
-    private bool _selfTestDone;
-
-    private async Task RunSeatFlowSelfTest(string from, string to, string date, string? train)
+    /// <summary>Reads one segment's wagon map and writes a one-line summary. False if vr.fi failed.</summary>
+    private async Task<bool> RunSeatFlowSelfTest(string from, string to, string date, string? train)
     {
-        if (_selfTestDone) return;
-        _selfTestDone = true;
+        string file = Path.Combine(_capture!.SessionDir, $"seatflow-{from}-{to}-{date}.txt");
         try
         {
             _status.Text = $"Seat-flow self-test: {from}->{to} {date}…";
             var result = await ReadSegmentAsync(from, to, date, train);
-            string summary = result.Failure(from, to) ?? (result.MapJson is { } map
+            var failure = result.Failure(from, to);
+            string summary = failure ?? (result.MapJson is { } map
                 ? $"train {result.Train}: " + DescribeSeats(VrSeats.Core.Seats.WagonMap.Parse(map).Seats)
                 : "no direct train sold for this pair");
-            File.WriteAllText(Path.Combine(_capture!.SessionDir, $"seatflow-{from}-{to}-{date}.txt"), summary + Environment.NewLine);
-            _status.Text = "Seat-flow result: " + summary;
+            File.WriteAllText(file, summary + Environment.NewLine);
+            return failure == null;
         }
-        catch (Exception ex) { _status.Text = "seatflow error: " + ex.Message; }
+        catch (Exception ex)
+        {
+            File.WriteAllText(file, "error: " + ex + Environment.NewLine);
+            return false;
+        }
     }
 
-    /// <summary>
-    /// Builds the per-segment occupancy matrix for one train and writes an ASCII chart, to validate
-    /// the multi-leg driver headlessly before wiring the visual UI.
-    /// </summary>
-    private async Task RunOccupancySelfTest(string from, string to, string date, string? train)
+    /// <summary>Builds one train's seat timeline and writes it as an ASCII chart. False on any error.</summary>
+    private async Task<bool> RunOccupancySelfTest(string from, string to, string date, string? train)
     {
-        if (_selfTestDone) return;
-        _selfTestDone = true;
         try
         {
             var (used, matrix) = await BuildOccupancyAsync(from, to, DateOnly.Parse(date), train);
             var outFile = Path.Combine(_capture!.SessionDir, $"occupancy-{from}-{to}-{date}.txt");
             File.WriteAllText(outFile, $"{from}->{to} {date} train {used}\nstops: {string.Join(" ", matrix.Stops)}  ({matrix.Seats.Count} seats)\n\n" + matrix.ToAsciiChart(0));
-            _status.Text = $"Occupancy done: {matrix.Seats.Count} seats, {matrix.SegmentCount} segments -> {Path.GetFileName(outFile)}";
+            return true;
         }
         catch (Exception ex)
         {
-            try { File.WriteAllText(Path.Combine(_capture!.SessionDir, "occupancy-error.txt"), ex.ToString()); } catch { }
-            _status.Text = "occupancy error: " + ex.Message;
+            File.WriteAllText(Path.Combine(_capture!.SessionDir, "occupancy-error.txt"), ex.ToString());
+            return false;
         }
     }
 
-    /// <summary>
-    /// Fast offline check of the wagon-map renderer: builds a SYNTHETIC matrix over the real
-    /// (cached) EDO floorplans and reports how many seats matched a shape and where the occupancy
-    /// strips landed — validating the SVG geometry without any vr.fi requests.
-    /// </summary>
     /// <summary>Offline render check for the price calendar: synthetic prices → HTML in the main view.</summary>
     private async Task RunPriceCalDemo()
     {
-        if (_selfTestDone) return;
-        _selfTestDone = true;
         try
         {
             var cal = new VrSeats.Core.Pricing.PriceCalendar("HKI", "OL");
@@ -736,17 +751,24 @@ public sealed class Form1 : Form
         catch (Exception ex) { _status.Text = "pricecaldemo error: " + ex.Message; }
     }
 
-    private async Task RunWagonMapSelfTest()
+    /// <summary>
+    /// Fast offline check of the wagon-map renderer: builds a SYNTHETIC matrix over the real
+    /// (cached) EDO floorplans and reports how many seats matched a shape and where the occupancy
+    /// strips landed — validating the SVG geometry without any vr.fi API calls. Writes
+    /// selftest-result.json; false if the floorplan is missing, nothing rendered or a strip is off its seat.
+    /// </summary>
+    private async Task<bool> RunWagonMapSelfTest()
     {
-        if (_selfTestDone) return;
-        _selfTestDone = true;
+        string dir = Path.Combine(_captureRoot, "wagonmap-selftest");
+        Directory.CreateDirectory(dir);
+        string resultFile = Path.Combine(dir, "selftest-result.json");
         try
         {
             _status.Text = "Wagon-map self-test: fetching floorplans…";
             using var store = new VrSeats.Core.Seats.FloorplanStore();
             var down = await store.GetAsync("EDO", "down");
             var up = await store.GetAsync("EDO", "up");
-            if (down == null) { _status.Text = "self-test: EDO_down.svg unavailable"; return; }
+            if (down == null) throw new InvalidOperationException("EDO_down.svg unavailable");
 
             // Real seat numbers per deck, parsed straight from the SVGs.
             int[] Nums(string? svg) => svg == null ? Array.Empty<int>()
@@ -776,8 +798,6 @@ public sealed class Form1 : Form
 
             var demoNames = new Dictionary<string, string> { ["HKI"] = "Helsinki", ["TPE"] = "Tampere", ["OL"] = "Oulu" };
             var html = await VrSeats.Core.Seats.WagonMapHtml.ComposeAsync(matrix, store, "WAGON-MAP SELF-TEST EDO", demoNames);
-            string dir = Path.Combine(_captureRoot, "wagonmap-selftest");
-            Directory.CreateDirectory(dir);
             string file = Path.Combine(dir, "map.html");
             await File.WriteAllTextAsync(file, html);
 
@@ -820,14 +840,16 @@ async () => {
 }
 """;
             var result = await RunPageScriptAsync(probe, 15, needVrPage: false);
-            await File.WriteAllTextAsync(Path.Combine(dir, "selftest-result.json"), result);
-            _status.Text = "wagonmap self-test: " + result;
-            Console.WriteLine("WAGONMAP-SELFTEST " + result);
+            await File.WriteAllTextAsync(resultFile, result);
+            using var doc = System.Text.Json.JsonDocument.Parse(result);
+            var r = doc.RootElement;
+            return r.TryGetProperty("strips", out var strips) && strips.GetInt32() > 0 &&
+                   r.TryGetProperty("onSeat", out var onSeat) && onSeat.GetInt32() == strips.GetInt32();
         }
         catch (Exception ex)
         {
-            _status.Text = "wagonmap self-test error: " + ex.Message;
-            Console.WriteLine("WAGONMAP-SELFTEST ERROR " + ex);
+            await File.WriteAllTextAsync(resultFile, System.Text.Json.JsonSerializer.Serialize(new { error = ex.ToString() }));
+            return false;
         }
     }
 
