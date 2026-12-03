@@ -1,9 +1,13 @@
 param(
     [string]$From = "HKI",
     [string]$To = "TPE",
-    [string]$Date = "2026-07-27",
-    [string]$Train = "35"
+    [string]$Date = (Get-Date).AddDays(14).ToString("yyyy-MM-dd"),
+    [string]$Train = ""   # empty = first direct train of the day
 )
+
+# Manual live check of the seat-map flow: runs the occupancy self-test, then verifies in the
+# newest capture that wagonMap.getWagonMapData answered with seat data and that no sales session
+# was created. The host window stays open after the run; close it to let this script finish.
 
 $ErrorActionPreference = "Stop"
 
@@ -18,24 +22,21 @@ if (-not (Test-Path $hostProject)) {
 
 $beforeLatest = $null
 if (Test-Path $captureRoot) {
-    $beforeLatest = Get-ChildItem $captureRoot -Directory |
+    $beforeLatest = Get-ChildItem $captureRoot -Directory -Filter "capture-*" |
         Sort-Object LastWriteTime -Descending |
         Select-Object -First 1
 }
 
-Write-Host "Running occupancy smoke: $From -> $To on $Date train $Train"
-& dotnet run --project $hostProject -- occupancy $From $To $Date $Train
+$hostArgs = @("occupancy", $From, $To, $Date)
+if ($Train) { $hostArgs += $Train }
+Write-Host "Running occupancy smoke: $From -> $To on $Date train $(if ($Train) { $Train } else { '(auto)' })"
+& dotnet run --project $hostProject -- @hostArgs
 if ($LASTEXITCODE -ne 0) {
     Write-Error "Occupancy command failed with exit code $LASTEXITCODE"
     exit $LASTEXITCODE
 }
 
-if (-not (Test-Path $captureRoot)) {
-    Write-Error "Capture directory was not created: $captureRoot"
-    exit 20
-}
-
-$latest = Get-ChildItem $captureRoot -Directory |
+$latest = Get-ChildItem $captureRoot -Directory -Filter "capture-*" |
     Sort-Object LastWriteTime -Descending |
     Select-Object -First 1
 
@@ -48,57 +49,47 @@ if ($beforeLatest -and $latest.FullName -eq $beforeLatest.FullName) {
     Write-Warning "Latest capture folder did not change. Continuing with current latest capture."
 }
 
-$wagonReqs = @()
+$mapFiles = @(Get-ChildItem $latest.FullName -Filter "*-wagonMap_getWagonMapData.json" | Sort-Object Name)
+$saleFiles = @(Get-ChildItem $latest.FullName -Filter "*-sales_*.json")
 $objectCount = 0
-$nullCount = 0
 $seatFree = 0
 $seatTaken = 0
 
-Get-ChildItem $latest.FullName "*-v7.req.json" | Sort-Object Name | ForEach-Object {
-    $req = Get-Content $_.FullName -Raw | ConvertFrom-Json
-    if ($req.operationName -ne "getWagonMapData") {
-        return
-    }
-
-    $wagonReqs += $_.Name
-
-    $respPath = Join-Path $latest.FullName ($_.Name -replace "\.req", "")
-    if (-not (Test-Path $respPath)) {
-        return
-    }
-
-    $resp = Get-Content $respPath -Raw | ConvertFrom-Json
-    if (-not $resp.data -or -not ($resp.data.PSObject.Properties.Name -contains "wagonMapData")) {
-        return
-    }
-
-    if ($null -eq $resp.data.wagonMapData) {
-        $nullCount++
-        return
-    }
+foreach ($f in $mapFiles) {
+    $resp = Get-Content $f.FullName -Raw | ConvertFrom-Json
+    $map = @($resp)[0].result.data
+    if ($null -eq $map -or $null -eq $map.coaches) { continue }
 
     $objectCount++
-
-    $mapJson = $resp.data.wagonMapData | ConvertTo-Json -Depth 30 -Compress
+    $mapJson = $map | ConvertTo-Json -Depth 30 -Compress
     $seatFree += ([regex]::Matches($mapJson, '"bookable":true')).Count
     $seatTaken += ([regex]::Matches($mapJson, '"bookable":false')).Count
 }
 
 Write-Host "Capture folder: $($latest.FullName)"
-Write-Host "getWagonMapData requests: $($wagonReqs.Count)"
-Write-Host "wagonMapData object responses: $objectCount"
-Write-Host "wagonMapData null responses: $nullCount"
+Write-Host "getWagonMapData responses: $($mapFiles.Count) ($objectCount with coaches)"
+Write-Host "sales.* calls: $($saleFiles.Count)"
 Write-Host "bookable=true count: $seatFree"
 Write-Host "bookable=false count: $seatTaken"
 
+if ($saleFiles.Count -gt 0) {
+    Write-Error "Smoke check failed: the run called sales.* endpoints; the seat flow must not create sales."
+    exit 32
+}
+
 if ($objectCount -lt 1) {
-    Write-Error "Smoke check failed: no non-null wagonMapData responses were captured."
+    Write-Error "Smoke check failed: no wagon map with coaches was captured."
     exit 30
 }
 
 if (($seatFree + $seatTaken) -lt 1) {
-    Write-Error "Smoke check failed: non-null wagonMapData had no seat availability markers."
+    Write-Error "Smoke check failed: the wagon maps had no seat availability markers."
     exit 31
+}
+
+if ($seatFree -lt 1) {
+    Write-Error "Smoke check failed: no seat was bookable on any segment. Is the train sold out? Try another -Train or -Date."
+    exit 33
 }
 
 Write-Host "Smoke check passed."
