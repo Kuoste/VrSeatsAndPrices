@@ -17,14 +17,12 @@ public sealed class CaptureLog : IDisposable
     private int _seq;
 
     public string SessionDir { get; }
-    public string IndexPath { get; }
 
     public CaptureLog(string rootDir)
     {
         SessionDir = Path.Combine(rootDir, "capture-" + DateTime.Now.ToString("yyyyMMdd-HHmmss"));
         Directory.CreateDirectory(SessionDir);
-        IndexPath = Path.Combine(SessionDir, "index.ndjson");
-        _index = new StreamWriter(IndexPath, append: true, Encoding.UTF8) { AutoFlush = true };
+        _index = new StreamWriter(Path.Combine(SessionDir, "index.ndjson"), append: true, Encoding.UTF8) { AutoFlush = true };
     }
 
     /// <summary>Records a response, writing body files when present. Returns the stored record.</summary>

@@ -1,6 +1,7 @@
 using System.Globalization;
-using System.Text;
+using System.Net;
 using System.Text.Json;
+using System.Text;
 
 namespace VrSeats.Core.Pricing;
 
@@ -85,10 +86,8 @@ public static class PriceCalendarHtml
         return sb.ToString();
     }
 
-    private static string Esc(string s) => s.Replace("&", "&amp;").Replace("<", "&lt;").Replace(">", "&gt;");
-
     private static string Page(string title, string body, string cheapest, string trainsJson) => $$"""
-<!doctype html><html><head><meta charset="utf-8"><title>{{Esc(title)}}</title>
+<!doctype html><html><head><meta charset="utf-8"><title>{{WebUtility.HtmlEncode(title)}}</title>
 <style>
   body { font-family:'Segoe UI',system-ui,sans-serif; margin:0; background:#f4f5f7; color:#1b2330; }
   header { position:sticky; top:0; background:#fff; border-bottom:1px solid #e2e5ea; padding:10px 16px; z-index:5; box-shadow:0 1px 4px rgba(0,0,0,.05); }
@@ -120,7 +119,7 @@ public static class PriceCalendarHtml
   #pop .none { padding:4px 12px; color:#8a93a3; }
 </style></head>
 <body>
-<header><h1>{{Esc(title)}}</h1><div class="sub">{{Esc(cheapest)}} · hover a day for trains · click to set the date</div></header>
+<header><h1>{{WebUtility.HtmlEncode(title)}}</h1><div class="sub">{{WebUtility.HtmlEncode(cheapest)}} · hover a day for trains · click to set the date</div></header>
 <main>{{body}}</main>
 <div id="pop"></div>
 <script id="trains" type="application/json">{{trainsJson}}</script>

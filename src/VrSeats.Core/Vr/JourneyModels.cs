@@ -11,7 +11,6 @@ public enum JourneyScope
 public sealed record JourneyLeg(
     string TrainNumber,
     string TrainType,
-    string Type,
     string DepartureStation,
     string ArrivalStation,
     DateTimeOffset DepartureTime,

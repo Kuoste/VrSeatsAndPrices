@@ -1,7 +1,7 @@
 namespace VrSeats.Core.Pricing;
 
 /// <summary>Cheapest available price for a single departure date on a given origin/destination.</summary>
-public sealed record DayPrice(DateOnly Date, decimal? LowestPrice, string Currency = "EUR")
+public sealed record DayPrice(DateOnly Date, decimal? LowestPrice)
 {
     public bool Available => LowestPrice is > 0;
 }

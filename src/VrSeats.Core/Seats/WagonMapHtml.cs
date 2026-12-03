@@ -1,5 +1,6 @@
-using System.Text;
+using System.Net;
 using System.Text.Json;
+using System.Text;
 
 namespace VrSeats.Core.Seats;
 
@@ -50,9 +51,9 @@ public static class WagonMapHtml
             var decks = await store.GetCoachDecksAsync(c, ct);
             // Render upper deck first so the lower deck appears lower in the image.
             decks = decks.OrderByDescending(d => d.floor).ToList();
-            body.Append($"<section class='coach'><h2>Coach {c.Number} <span class='ctype'>· {Esc(c.Type)}{(c.FloorCount >= 2 ? " · double-deck" : "")}</span></h2>");
+            body.Append($"<section class='coach'><h2>Coach {c.Number} <span class='ctype'>· {WebUtility.HtmlEncode(c.Type)}{(c.FloorCount >= 2 ? " · double-deck" : "")}</span></h2>");
             if (decks.Count == 0)
-                body.Append($"<p class='warn'>No floorplan available for coach type “{Esc(c.Type)}”.</p>");
+                body.Append($"<p class='warn'>No floorplan available for coach type “{WebUtility.HtmlEncode(c.Type)}”.</p>");
             foreach (var (floor, svg) in decks)
             {
                 string label = c.FloorCount >= 2 ? (floor == 1 ? "Lower deck" : "Upper deck") : "";
@@ -79,10 +80,8 @@ public static class WagonMapHtml
         return svg.Substring(0, i) + tag + svg.Substring(end);
     }
 
-    private static string Esc(string s) => s.Replace("&", "&amp;").Replace("<", "&lt;").Replace(">", "&gt;");
-
     private static string Page(string title, string payloadJson, string body) => $$"""
-<!doctype html><html><head><meta charset="utf-8"><title>{{Esc(title)}}</title>
+<!doctype html><html><head><meta charset="utf-8"><title>{{WebUtility.HtmlEncode(title)}}</title>
 <style>
   :root { --free:#ffffff; --taken:#d23b3b; --taken-seat:#d6d9de; }
   body { font-family: 'Segoe UI', system-ui, sans-serif; margin:0; background:#f4f5f7; color:#1b2330; }
@@ -103,7 +102,7 @@ public static class WagonMapHtml
 </style></head>
 <body>
 <header>
-  <h1>{{Esc(title)}}</h1>
+  <h1>{{WebUtility.HtmlEncode(title)}}</h1>
   <div class="legend">
     <span><span class="swatch" style="background:var(--free)"></span>free</span>
     <span><span class="swatch" style="background:var(--taken)"></span>taken</span>

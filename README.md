@@ -39,8 +39,7 @@ old GraphQL endpoint `/api/v7` is no longer used (late 2026).
 "Request blocked", HTTP 403) without it. So the host runs these requests as `fetch()` inside its
 vr.fi WebView page (`SeatFlow.BuildFetchScript`, passed to `VrClient` as its transport), one at a
 time. On a 401/403 it clears cookies, reloads vr.fi (fresh session + token) and retries once; a long
-price-calendar run sees about one such 403 per ~60 requests. `VrSeats.Probe` still uses plain
-HTTPS and so now stops with the firewall message.
+price-calendar run sees about one such 403 per ~60 requests.
 
 ### Seat occupancy (the per-seat timeline)
 
@@ -93,22 +92,16 @@ also the runtime data path for journey searches.
 ## Projects
 
 - `src/VrSeats.Core` — all logic, no platform deps. `Vr/VrClient`, `Pricing/PriceCalendarService`, capture models.
-- `src/VrSeats.Probe` — console price calendar over plain HTTPS; blocked by vr.fi's WAF since late 2026.
 - `src/VrSeats.Host` — the app (Windows, WebView2): seat map, price calendar, and the capture harness.
 - `tests/VrSeats.Core.Tests` — pure-logic unit tests.
 
 ## Run
 
 ```sh
-# Monthly price calendar (FROM TO DAYS START) — plain HTTPS, now blocked by vr.fi's WAF;
-# use the host's "Price calendar" tab instead.
-dotnet run --project src/VrSeats.Probe -- HKI OL 30 2026-07-01
-
 # Seat-occupancy timeline UI: launch the host, use the "Build seat timeline" bar.
 #   From/To: type a station name (autocomplete, e.g. "Kajaani") — no codes to remember.
 #   Date: Monday-first calendar popup + ◀ ▶ day arrows (shows weekday).
 #   Train: live direct-train dropdown, refreshed on date/route change (keeps your pick if it still runs).
-#   "Use vr.fi selection": replays the last search you did on the vr.fi page (from/to/date + opened train).
 dotnet run --project src/VrSeats.Host
 # headless validation of the seat timeline (writes an ASCII chart to the capture folder):
 #   VrSeats.Host occupancy HKI OL 2026-07-16 [TRAIN]

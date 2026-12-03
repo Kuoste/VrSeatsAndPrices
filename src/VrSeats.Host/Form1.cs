@@ -6,9 +6,9 @@ using VrSeats.Core.Capture;
 namespace VrSeats.Host;
 
 /// <summary>
-/// Capture harness: a real (WAF-cleared) browser pointed at vr.fi that records every JSON
-/// response the page fetches. Use it to discover the price-calendar / seat-map APIs, then
-/// graduate those into typed clients in VrSeats.Core.
+/// The app: seat timeline, price calendar and a vr.fi browser tab. The browser page is also the
+/// data path (vr.fi's firewall only answers a real page) and records every JSON response it
+/// fetches to the capture folder, which is how the APIs were worked out.
 /// </summary>
 public sealed class Form1 : Form
 {
@@ -80,7 +80,7 @@ public sealed class Form1 : Form
     public Form1(string[]? args = null)
     {
         _args = args ?? Array.Empty<string>();
-        Text = "VrSeats — capture harness";
+        Text = "VrSeats";
         Width = 1400;
         Height = 900;
         StartPosition = FormStartPosition.CenterScreen;
@@ -413,15 +413,13 @@ public sealed class Form1 : Form
             var scope = _cabins.Checked ? VrSeats.Core.Vr.JourneyScope.OnlyBedCabins : VrSeats.Core.Vr.JourneyScope.All;
             int total = end.DayNumber - start.DayNumber + 1, done = 0;
 
-            // One day at a time through the vr.fi page (the page lock serialises the calls anyway).
-            var svc = new VrSeats.Core.Pricing.PriceCalendarService(PageVr, maxConcurrency: 1,
-                minSpacing: TimeSpan.FromMilliseconds(150));
+            var svc = new VrSeats.Core.Pricing.PriceCalendarService(PageVr);
             var progress = new Progress<VrSeats.Core.Pricing.PriceCalendarService.DayResult>(
                 _ => { done++; if (done % 5 == 0 || done == total) _status.Text = $"Loading prices… {done}/{total} days"; });
             _status.Text = $"Loading prices {from}→{to} {start:yyyy-MM-dd}…{end:yyyy-MM-dd}…";
 
             // No schedule filter here — fetch every option so the time windows can be re-applied live.
-            _priceResults = await svc.BuildResultsAsync(from, to, start, end, scope, null, progress);
+            _priceResults = await svc.BuildAsync(from, to, start, end, scope, progress);
             _priceFrom = from; _priceTo = to;
             RenderPriceCalendar();
             _status.Text = $"Prices loaded: {_priceResults.Count(r => r.Price.Available)} priced days. Adjust filters to refine.";
@@ -655,7 +653,7 @@ public sealed class Form1 : Form
             _status.Text = $"Seat-flow self-test: {from}->{to} {date}…";
             var result = await ReadSegmentAsync(from, to, date, train);
             string summary = result.Failure(from, to) ?? (result.MapJson is { } map
-                ? $"train {result.Train}: " + DescribeSeats(VrSeats.Core.Seats.WagonMap.Parse(map))
+                ? $"train {result.Train}: " + DescribeSeats(VrSeats.Core.Seats.WagonMap.Parse(map).Seats)
                 : "no direct train sold for this pair");
             File.WriteAllText(Path.Combine(_capture!.SessionDir, $"seatflow-{from}-{to}-{date}.txt"), summary + Environment.NewLine);
             _status.Text = "Seat-flow result: " + summary;
@@ -688,7 +686,7 @@ public sealed class Form1 : Form
     /// <summary>
     /// Fast offline check of the wagon-map renderer: builds a SYNTHETIC matrix over the real
     /// (cached) EDO floorplans and reports how many seats matched a shape and where the occupancy
-    /// strips landed — validating the SVG geometry without running the live, rate-limited sale flow.
+    /// strips landed — validating the SVG geometry without any vr.fi requests.
     /// </summary>
     /// <summary>Offline render check for the price calendar: synthetic prices → HTML in the main view.</summary>
     private async Task RunPriceCalDemo()
@@ -765,7 +763,7 @@ public sealed class Form1 : Form
                 int k = 0;
                 foreach (var n in nums)
                 {
-                    var info = new VrSeats.Core.Seats.SeatInfo(new VrSeats.Core.Seats.SeatKey(1, floor, n), "ECO_CLASS_SEAT", "WINDOW", false);
+                    var info = new VrSeats.Core.Seats.SeatInfo(new VrSeats.Core.Seats.SeatKey(1, floor, n), "ECO_CLASS_SEAT", "WINDOW");
                     var seg0 = new[] { new VrSeats.Core.Seats.SeatStatus(info, k % 2 != 0) }; // bookable=false → taken
                     var seg1 = new[] { new VrSeats.Core.Seats.SeatStatus(info, k % 3 != 0) };
                     matrix.ApplySegment(0, seg0);

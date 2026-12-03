@@ -2,7 +2,7 @@ namespace VrSeats.Core.Digitraffic;
 
 /// <summary>
 /// Curated set of major long-distance stations. Used to coarsen the seat-occupancy segmentation
-/// so we don't create a sale for every tiny halt — only where meaningful numbers board/alight —
+/// so we don't read a wagon map for every tiny halt — only where meaningful numbers board/alight —
 /// while always keeping the traveller's own origin/destination. Easily edited to taste.
 /// </summary>
 public static class Stations
