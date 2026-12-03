@@ -21,7 +21,17 @@ public sealed class Form1 : Form
     private readonly string _captureRoot;
     private bool _interestingOnly = true;
     private readonly string[] _args;
-    private TaskCompletionSource<string>? _webMessage;
+
+    // Page-context calls: vr.fi's firewall only lets searchJourney and the wagon map through from a
+    // real page, so they run as scripts in _web. One at a time (_pageLock), results matched by id.
+    private const string VrHome = "https://www.vr.fi/junaliput";
+    private readonly SemaphoreSlim _pageLock = new(1, 1);
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<string, TaskCompletionSource<string>> _pending = new();
+    private TaskCompletionSource<bool> _vrReady = NewReady(); // completes when a top-level navigation ends: true = vr.fi loaded
+    private VrSeats.Core.Vr.VrClient? _pageVr;
+    private VrSeats.Core.Vr.VrClient PageVr => _pageVr ??= new VrSeats.Core.Vr.VrClient(PageFetchAsync);
+
+    private static TaskCompletionSource<bool> NewReady() => new(TaskCreationOptions.RunContinuationsAsynchronously);
 
     // Seat-timeline selection UI.
     private VrSeats.Core.Digitraffic.StationDirectory? _stations;
@@ -353,8 +363,7 @@ public sealed class Form1 : Form
         _trainGrid.DefaultCellStyle.ForeColor = SystemColors.GrayText;
         try
         {
-            using var vr = new VrSeats.Core.Vr.VrClient();
-            var opts = await vr.SearchJourneyAsync(from, to, _tlDate);
+            var opts = await PageVr.SearchJourneyAsync(from, to, _tlDate);
             var directs = opts.Where(o => o.IsDirect).OrderBy(o => o.DepartureTime).ToList();
 
             _trainGrid.Rows.Clear();
@@ -407,8 +416,9 @@ public sealed class Form1 : Form
             var scope = _cabins.Checked ? VrSeats.Core.Vr.JourneyScope.OnlyBedCabins : VrSeats.Core.Vr.JourneyScope.All;
             int total = end.DayNumber - start.DayNumber + 1, done = 0;
 
-            using var vr = new VrSeats.Core.Vr.VrClient();
-            var svc = new VrSeats.Core.Pricing.PriceCalendarService(vr);
+            // One day at a time through the vr.fi page (the page lock serialises the calls anyway).
+            var svc = new VrSeats.Core.Pricing.PriceCalendarService(PageVr, maxConcurrency: 1,
+                minSpacing: TimeSpan.FromMilliseconds(150));
             var progress = new Progress<VrSeats.Core.Pricing.PriceCalendarService.DayResult>(
                 _ => { done++; if (done % 5 == 0 || done == total) _status.Text = $"Loading prices… {done}/{total} days"; });
             _status.Text = $"Loading prices {from}→{to} {start:yyyy-MM-dd}…{end:yyyy-MM-dd}…";
@@ -495,14 +505,19 @@ public sealed class Form1 : Form
         var core = _web.CoreWebView2;
         core.WebResourceResponseReceived += OnResponseReceived;
         core.SourceChanged += (_, _) => BeginInvoke(() => _address.Text = core.Source);
+        core.NavigationStarting += (_, _) => { if (_vrReady.Task.IsCompleted) _vrReady = NewReady(); };
+        core.NavigationCompleted += (_, e) => _vrReady.TrySetResult(e.IsSuccess && IsVrPage(core.Source));
         core.WebMessageReceived += (_, e) =>
         {
             try
             {
                 var msg = e.TryGetWebMessageAsString();
                 // Ignore unrelated page postMessage traffic; consume only our SeatFlow payloads.
-                if (msg.Contains("\"__vrseats\"", StringComparison.Ordinal))
-                    _webMessage?.TrySetResult(msg);
+                if (!msg.Contains("\"" + VrSeats.Core.Vr.SeatFlow.MessageMarker + "\"", StringComparison.Ordinal)) return;
+                using var doc = System.Text.Json.JsonDocument.Parse(msg);
+                if (doc.RootElement.TryGetProperty("rid", out var rid) && rid.GetString() is { } id &&
+                    _pending.TryGetValue(id, out var waiting))
+                    waiting.TrySetResult(msg);
             }
             catch { }
         };
@@ -528,47 +543,124 @@ public sealed class Form1 : Form
 
         _status.Text = $"Ready. Capturing to: {_capture.SessionDir}";
 
-        // Seed station autocomplete + the initial train list (independent of the browser session).
-        await PopulateStationsAsync();
-        await RefreshTrainsAsync();
-
-        // CLI self-tests: `VrSeats.Host seatflow FROM TO yyyy-MM-dd`
+        // CLI self-tests: `VrSeats.Host seatflow FROM TO yyyy-MM-dd [TRAIN]`
         //                 `VrSeats.Host occupancy FROM TO yyyy-MM-dd [TRAIN]`
+        // The offline render checks (wagonmap, pricecaldemo) take over the browser with a local
+        // page, so they skip the initial train list (which needs the vr.fi page).
+        bool offlineSelfTest = false;
         if (_args.Length >= 4 && _args[0].Equals("seatflow", StringComparison.OrdinalIgnoreCase))
-            core.NavigationCompleted += async (_, _) => await RunSeatFlowSelfTest(_args[1], _args[2], _args[3]);
+            core.NavigationCompleted += async (_, _) => await RunSeatFlowSelfTest(_args[1], _args[2], _args[3], _args.Length > 4 ? _args[4] : null);
         else if (_args.Length >= 4 && _args[0].Equals("occupancy", StringComparison.OrdinalIgnoreCase))
             core.NavigationCompleted += async (_, _) => await RunOccupancySelfTest(_args[1], _args[2], _args[3], _args.Length > 4 ? _args[4] : null);
-        else if (_args.Length >= 1 && _args[0].Equals("pricetab", StringComparison.OrdinalIgnoreCase))
-            { _tabs!.SelectedIndex = 1; if (_args.Length >= 3) { _cboFrom.Text = _args[1]; _cboTo.Text = _args[2]; } await LoadPricesAsync(); }
         else if (_args.Length >= 1 && _args[0].Equals("wagonmap", StringComparison.OrdinalIgnoreCase))
-            core.NavigationCompleted += async (_, _) => await RunWagonMapSelfTest();
+            { offlineSelfTest = true; core.NavigationCompleted += async (_, _) => await RunWagonMapSelfTest(); }
         else if (_args.Length >= 1 && _args[0].Equals("pricecaldemo", StringComparison.OrdinalIgnoreCase))
-            core.NavigationCompleted += async (_, _) => await RunPriceCalDemo();
+            { offlineSelfTest = true; core.NavigationCompleted += async (_, _) => await RunPriceCalDemo(); }
 
-        Navigate("https://www.vr.fi/junaliput");
+        // Load vr.fi first: the train list and prices are fetched inside this page.
+        Navigate(VrHome);
+
+        // Seed station autocomplete (Digitraffic) + the initial train list (vr.fi page).
+        await PopulateStationsAsync();
+        if (!offlineSelfTest) await RefreshTrainsAsync();
+
+        if (_args.Length >= 1 && _args[0].Equals("pricetab", StringComparison.OrdinalIgnoreCase))
+            { _tabs!.SelectedIndex = 1; if (_args.Length >= 3) { _cboFrom.Text = _args[1]; _cboTo.Text = _args[2]; } await LoadPricesAsync(); }
     }
 
-    /// <summary>Runs a page-context script and awaits its postMessage result (with timeout).</summary>
-    private async Task<string> RunScriptAsync(string js, int timeoutSec = 45)
+    private static bool IsVrPage(string? url) =>
+        Uri.TryCreate(url, UriKind.Absolute, out var u) && u.Scheme == Uri.UriSchemeHttps &&
+        u.Host.Equals("www.vr.fi", StringComparison.OrdinalIgnoreCase);
+
+    /// <summary>
+    /// Runs an async JS function expression in the browser and returns the JSON object it returns
+    /// (or <c>{"error":"timeout"}</c>). Calls are serialised; unless <paramref name="needVrPage"/>
+    /// is false, a loaded vr.fi page is ensured first.
+    /// </summary>
+    private async Task<string> RunPageScriptAsync(string asyncFunction, int timeoutSec = 45, bool needVrPage = true,
+        CancellationToken ct = default)
     {
-        _webMessage = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
-        await _web.CoreWebView2.ExecuteScriptAsync(js);
-        var done = await Task.WhenAny(_webMessage.Task, Task.Delay(TimeSpan.FromSeconds(timeoutSec)));
-        return done == _webMessage.Task ? _webMessage.Task.Result : "{\"error\":\"timeout\"}";
+        await _pageLock.WaitAsync(ct);
+        try
+        {
+            if (needVrPage) await EnsureVrPageAsync();
+            var rid = Guid.NewGuid().ToString("N");
+            var tcs = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
+            _pending[rid] = tcs;
+            try
+            {
+                await _web.CoreWebView2.ExecuteScriptAsync(VrSeats.Core.Vr.SeatFlow.Wrap(asyncFunction, rid));
+                var done = await Task.WhenAny(tcs.Task, Task.Delay(TimeSpan.FromSeconds(timeoutSec), ct));
+                return done == tcs.Task ? tcs.Task.Result : "{\"error\":\"timeout\"}";
+            }
+            finally { _pending.TryRemove(rid, out _); }
+        }
+        finally { _pageLock.Release(); }
+    }
+
+    /// <summary>Waits for the browser to hold a loaded vr.fi page, navigating there if it doesn't. Call under _pageLock.</summary>
+    private async Task EnsureVrPageAsync()
+    {
+        for (int attempt = 0; attempt < 2; attempt++)
+        {
+            var ready = _vrReady.Task;
+            var done = await Task.WhenAny(ready, Task.Delay(TimeSpan.FromSeconds(30)));
+            if (done == ready && ready.Result && IsVrPage(_web.CoreWebView2.Source)) return;
+            _vrReady = NewReady();
+            _web.CoreWebView2.Navigate(VrHome);
+        }
+        throw new InvalidOperationException("The vr.fi page did not load. Check the Capture (dev) tab.");
+    }
+
+    /// <summary>
+    /// VrClient transport: GET a vr.fi path from inside the page, so the request carries the WAF
+    /// token. Callers may be on a pool thread (PriceCalendarService uses ConfigureAwait(false)),
+    /// and WebView2 only works on the UI thread, so the call is started there.
+    /// </summary>
+    private Task<string> PageFetchAsync(string pathAndQuery, CancellationToken ct) =>
+        InvokeRequired ? Invoke(() => PageFetchOnUiAsync(pathAndQuery, ct)) : PageFetchOnUiAsync(pathAndQuery, ct);
+
+    /// <summary>The UI-thread part of <see cref="PageFetchAsync"/>. On 401/403 the session is refreshed once and the request retried.</summary>
+    private async Task<string> PageFetchOnUiAsync(string pathAndQuery, CancellationToken ct)
+    {
+        var script = VrSeats.Core.Vr.SeatFlow.BuildFetchScript(pathAndQuery);
+        for (int attempt = 0; ; attempt++)
+        {
+            var result = await RunPageScriptAsync(script, 30, ct: ct);
+            using var doc = System.Text.Json.JsonDocument.Parse(result);
+            var r = doc.RootElement;
+            int status = r.TryGetProperty("status", out var s) && s.TryGetInt32(out var si) ? si : 0;
+            string body = r.TryGetProperty("body", out var b) && b.ValueKind == System.Text.Json.JsonValueKind.String ? b.GetString()! : "";
+            if (status is >= 200 and < 300) return body;
+            if (attempt == 0 && status is 401 or 403)
+            {
+                await ClearSessionAndReloadAsync();
+                continue;
+            }
+            if (status == 0)
+                throw new VrSeats.Core.Vr.VrHttpException(0, "vr.fi page request failed: " +
+                    (r.TryGetProperty("error", out var err) ? err.ToString() : "no response"));
+            throw VrSeats.Core.Vr.VrHttpException.From(status, body);
+        }
     }
 
     private bool _selfTestDone;
 
-    private async Task RunSeatFlowSelfTest(string from, string to, string date)
+    private async Task RunSeatFlowSelfTest(string from, string to, string date, string? train)
     {
         if (_selfTestDone) return;
         _selfTestDone = true;
         try
         {
             _status.Text = $"Seat-flow self-test: {from}->{to} {date}…";
-            var result = await RunScriptAsync(VrSeats.Core.Vr.SeatFlow.BuildScript(from, to, date));
+            var result = await RunWithRetryAsync(VrSeats.Core.Vr.SeatFlow.BuildSegmentScript(from, to, date, train));
             File.WriteAllText(Path.Combine(_capture!.SessionDir, $"seatflow-{from}-{to}-{date}.json"), result);
-            _status.Text = "Seat-flow result: " + (result.Length > 160 ? result[..160] : result);
+            using var doc = System.Text.Json.JsonDocument.Parse(result);
+            var root = doc.RootElement;
+            string summary = SegmentFailure(root, from, to) ?? (root.TryGetProperty("map", out var map)
+                ? $"train {root.GetProperty("train").GetString()}: " + DescribeSeats(VrSeats.Core.Seats.WagonMap.Parse(map.GetRawText()))
+                : "no direct train sold for this pair");
+            _status.Text = "Seat-flow result: " + summary;
         }
         catch (Exception ex) { _status.Text = "seatflow error: " + ex.Message; }
     }
@@ -702,7 +794,7 @@ public sealed class Form1 : Form
             await Task.Delay(700); // let the overlay script run
 
             const string probe = """
-(function(){
+async () => {
   const occ = JSON.parse(document.getElementById('occ').textContent);
   // Each seat strip should sit ON its seat (center within ~1 seat width), not piled at a corner.
   const strips = document.querySelectorAll('.occ-strip');
@@ -727,13 +819,12 @@ public sealed class Form1 : Form
       if (hi === null || s.num > hi.n) hi = { n:s.num, cx }; }
     if (lo && hi) flip = { loNum: lo.n, hiNum: hi.n, biggestOnLeft: hi.cx < lo.cx };
   }
-  window.chrome.webview.postMessage(JSON.stringify({
-        __vrseats: true,
+  return {
     seatsInData: occ.seats.length, decks: document.querySelectorAll('.deck').length,
-    strips: strips.length, onSeat, flip }));
-})();
+    strips: strips.length, onSeat, flip };
+}
 """;
-            var result = await RunScriptAsync(probe, 15);
+            var result = await RunPageScriptAsync(probe, 15, needVrPage: false);
             await File.WriteAllTextAsync(Path.Combine(dir, "selftest-result.json"), result);
             _status.Text = "wagonmap self-test: " + result;
             Console.WriteLine("WAGONMAP-SELFTEST " + result);
@@ -746,9 +837,9 @@ public sealed class Form1 : Form
     }
 
     /// <summary>
-    /// The multi-leg driver: determine the train's sellable segments, then for each run the seat
-    /// flow (create→read wagon map→ALWAYS release), folding bookable bits into the matrix.
-    /// Strictly sequential so at most one sale exists at a time.
+    /// The multi-leg driver: determine the train's sellable segments, then read each segment's
+    /// wagon map (searchJourney → wagonMap.getWagonMapData, no sales session), folding bookable
+    /// bits into the matrix. Strictly sequential and paced.
     /// </summary>
     private async Task<VrSeats.Core.Seats.OccupancyMatrix> BuildOccupancyAsync(
         string from, string to, DateOnly date, string? train, Action<string>? progress = null, bool majorStopsOnly = true)
@@ -756,20 +847,14 @@ public sealed class Form1 : Form
         using var dt = new VrSeats.Core.Digitraffic.DigitrafficClient();
         string d = date.ToString("yyyy-MM-dd");
 
-        // 0) Start from a clean session: a stale sessionId cookie makes tRPC return 401.
-        //    Clearing cookies + reloading re-mints both the session and the WAF token.
-        progress?.Invoke("Refreshing session…");
-        await ClearSessionAndReloadAsync();
-
-        // 1) Pick the train (page context, ONE search) if not given.
+        // 1) Pick the train (one search in the page) if not given.
         if (string.IsNullOrEmpty(train))
         {
             progress?.Invoke("Finding direct trains…");
-            var pick = await RunWithRetryAsync(VrSeats.Core.Vr.SeatFlow.BuildSearchTrainsScript(from, to, d));
-            using var pdoc = System.Text.Json.JsonDocument.Parse(pick);
-            train = pdoc.RootElement.TryGetProperty("trains", out var ts) && ts.GetArrayLength() > 0
-                ? ts[0].GetProperty("train").GetString()
-                : throw new InvalidOperationException("No direct train found for " + from + "->" + to);
+            var opts = await PageVr.SearchJourneyAsync(from, to, date);
+            train = opts.Where(o => o.IsDirect).OrderBy(o => o.DepartureTime)
+                        .Select(o => o.Legs[0].TrainNumber).FirstOrDefault()
+                    ?? throw new InvalidOperationException("No direct train found for " + from + "->" + to);
             progress?.Invoke($"Train {train}.");
         }
 
@@ -800,8 +885,9 @@ public sealed class Form1 : Form
             }
         }
 
-        // 3) Walk the stops in page context, lazily merging unsellable micro-hops. One sale per
-        //    sellable segment, strictly sequential, always released, with polite pacing.
+        // 3) Walk the stops in page context, lazily merging unsellable micro-hops. One wagon-map
+        //    read per sellable segment, strictly sequential, with polite pacing. Any API failure
+        //    stops the walk at once with vr.fi's answer (no fan-out over the remaining stop pairs).
         var segments = new List<(string from, string to, IReadOnlyList<VrSeats.Core.Seats.SeatStatus> seats)>();
         string? coachJson = null; // coach composition (constant across legs) for the wagon map
         int i = 0;
@@ -816,22 +902,24 @@ public sealed class Form1 : Form
                 var resultJson = await RunWithRetryAsync(js);
                 using var doc = System.Text.Json.JsonDocument.Parse(resultJson);
                 var root = doc.RootElement;
-                bool matched = root.TryGetProperty("matched", out var mm) && mm.ValueKind == System.Text.Json.JsonValueKind.True;
-                if (matched && root.TryGetProperty("map", out var map) && map.ValueKind == System.Text.Json.JsonValueKind.Object)
+                if (SegmentFailure(root, span[i], span[j]) is { } failure)
+                    throw new InvalidOperationException(failure);
+                if (root.TryGetProperty("map", out var map) && map.ValueKind == System.Text.Json.JsonValueKind.Object)
                 {
                     seats = VrSeats.Core.Seats.WagonMap.Parse(map.GetRawText());
                     coachJson ??= map.GetRawText();
                     break; // sellable: this is the segment [i, j]
                 }
-                await Task.Delay(800); // not sellable (micro-hop); extend and retry, politely
+                await Task.Delay(800); // train not sold for this pair (micro-hop); extend, politely
             }
             if (seats == null) { i++; continue; }     // nothing sellable from i; skip a stop
             segments.Add((span[i], span[j], seats));
             i = j;
-            await Task.Delay(1000); // polite gap between sales
+            await Task.Delay(1000); // polite gap between segments
         }
 
-        if (segments.Count == 0) throw new InvalidOperationException("No sellable segments returned data (rate-limited?).");
+        if (segments.Count == 0)
+            throw new InvalidOperationException($"vr.fi doesn't sell train {train} between any of the stops {from}→{to}.");
 
         // 4) Build the matrix over the sellable boundaries.
         var kept = new List<string> { segments[0].from };
@@ -842,32 +930,61 @@ public sealed class Form1 : Form
         return matrix;
     }
 
-    /// <summary>Runs a page-context script; on a 401 (session/rate-limit) reloads the page once and retries.</summary>
-    private async Task<string> RunWithRetryAsync(string js)
+    /// <summary>
+    /// Why a segment script failed, as a message for the user, or null if it succeeded or the
+    /// train simply isn't sold for this pair (matched: false with searchJourney OK).
+    /// </summary>
+    private static string? SegmentFailure(System.Text.Json.JsonElement root, string from, string to)
     {
-        var result = await RunScriptAsync(js);
-        if (result.Contains("\"sjStatus\":401"))
+        static string Str(System.Text.Json.JsonElement e, string name) =>
+            e.TryGetProperty(name, out var v) ? (v.ValueKind == System.Text.Json.JsonValueKind.String ? v.GetString() ?? "" : v.ToString()) : "";
+
+        if (root.TryGetProperty("error", out _))
+            return $"Seat map {from}→{to}: the page script failed ({Str(root, "error")}).";
+        if (Str(root, "sjStatus") is var sj && sj != "200")
+            return $"Seat map {from}→{to}: journey search answered HTTP {sj}. {Str(root, "sjError")}".TrimEnd();
+        bool matched = root.TryGetProperty("matched", out var m) && m.ValueKind == System.Text.Json.JsonValueKind.True;
+        if (matched && !root.TryGetProperty("map", out _))
+            return $"Seat map {from}→{to}: vr.fi returned no wagon map for train {Str(root, "train")} " +
+                   $"(HTTP {Str(root, "wagonStatus")}). {Str(root, "wagonError")}".TrimEnd();
+        return null;
+    }
+
+    private static string DescribeSeats(IReadOnlyList<VrSeats.Core.Seats.SeatStatus> seats) =>
+        $"{seats.Count} seats, {seats.Count(s => s.Bookable)} free, {seats.Count(s => !s.Bookable)} taken";
+
+    /// <summary>Runs a page-context script; on a 401/403 (stale session or WAF token) refreshes the page once and retries.</summary>
+    private async Task<string> RunWithRetryAsync(string asyncFunction)
+    {
+        var result = await RunPageScriptAsync(asyncFunction);
+        if (NeedsFreshSession(result))
         {
             await ClearSessionAndReloadAsync();
-            result = await RunScriptAsync(js);
+            result = await RunPageScriptAsync(asyncFunction);
         }
         return result;
     }
 
+    private static bool NeedsFreshSession(string resultJson) =>
+        resultJson.Contains("\"sjStatus\":401") || resultJson.Contains("\"sjStatus\":403") ||
+        resultJson.Contains("\"wagonStatus\":401") || resultJson.Contains("\"wagonStatus\":403");
+
+    /// <summary>
+    /// Clears cookies and reloads vr.fi, which re-mints the session and the WAF token (a stale
+    /// sessionId cookie makes tRPC answer 401). Holds the page lock so no script runs mid-reload.
+    /// </summary>
     private async Task ClearSessionAndReloadAsync()
     {
-        try { _web.CoreWebView2.CookieManager.DeleteAllCookies(); } catch { }
-        await ReloadAndWaitAsync();
-        await Task.Delay(2500); // let the WAF challenge + fresh session settle
-    }
-
-    private async Task ReloadAndWaitAsync()
-    {
-        var tcs = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        void Handler(object? s, CoreWebView2NavigationCompletedEventArgs e) { _web.CoreWebView2.NavigationCompleted -= Handler; tcs.TrySetResult(); }
-        _web.CoreWebView2.NavigationCompleted += Handler;
-        _web.CoreWebView2.Reload();
-        await Task.WhenAny(tcs.Task, Task.Delay(TimeSpan.FromSeconds(20)));
+        await _pageLock.WaitAsync();
+        try
+        {
+            try { _web.CoreWebView2.CookieManager.DeleteAllCookies(); } catch { }
+            _vrReady = NewReady();
+            _web.CoreWebView2.Navigate(VrHome);
+            await Task.WhenAny(_vrReady.Task, Task.Delay(TimeSpan.FromSeconds(20)));
+            await Task.Delay(2500); // let the WAF challenge + fresh session settle
+        }
+        finally { _pageLock.Release(); }
     }
 
     private void Navigate(string url)
@@ -888,10 +1005,14 @@ public sealed class Form1 : Form
                 ? e.Response.Headers.GetHeader("content-type")
                 : "";
 
-            if (!CaptureClassifier.LooksLikeJson(contentType)) return;
+            // JSON responses are recorded in full. Non-JSON answers from vr.fi's API (e.g. a firewall
+            // block page) are recorded as status only, so failures show up in the log.
+            bool json = CaptureClassifier.LooksLikeJson(contentType);
+            bool vrApi = url.StartsWith("https://www.vr.fi/api/", StringComparison.OrdinalIgnoreCase);
+            if (!json && !vrApi) return;
 
             string? body = null;
-            try
+            if (json) try
             {
                 using var stream = await e.Response.GetContentAsync();
                 if (stream != null)

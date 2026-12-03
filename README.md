@@ -24,26 +24,47 @@ purchase details with VR before making a booking.
 
 ## How the data works (the load-bearing findings)
 
-vr.fi is a Next.js SPA behind **AWS WAF**, with two backends:
+vr.fi is a Next.js SPA behind **AWS WAF**. Its site talks to a **tRPC** backend at `/api/trpc`; the
+old GraphQL endpoint `/api/v7` is no longer used (late 2026).
 
 | Need | Endpoint | Reachable without a browser? |
 |------|----------|------------------------------|
-| Journey search: schedule + cheapest price + legs + cabins + seats | `GET https://www.vr.fi/api/trpc/journey.searchJourney?batch=1&input=…` (**tRPC**) | **Yes** — no WAF token needed |
-| Cheapest-per-day strip (7 days/call) | `POST https://www.vr.fi/api/v7` → GraphQL `priceCalendarV2` | (request shape not yet captured) |
+| Journey search: schedule + cheapest price + legs + cabins + seats | `GET https://www.vr.fi/api/trpc/journey.searchJourney?batch=1&input=…` (**tRPC**) | **No** (since late 2026) — the WAF wants its token; runs in the WebView page |
 | Stops / train composition | `https://rata.digitraffic.fi` (Digitraffic open data) | Yes |
-| Per-seat map | `getWagonMapData` (GraphQL `/api/v7`), gated behind a sales session | **No — WebView only** |
+| Per-seat map (coaches + free/taken seats of one leg) | `GET /api/trpc/wagonMap.getWagonMapData?batch=1&input=…` | **No — WebView only**; no sales session needed |
 | Coach floorplans (seat geometry) | `GET https://www.vr.fi/static/floorplans/{TYPE}_{down\|up}.svg` | **Yes** — plain static asset, cached per type |
+
+**The WAF token.** The site's tRPC client sends the token from the page's AWS WAF integration
+(`AwsWafIntegration.getToken()`) as `x-aws-waf-token`, and the WAF blocks searchJourney (CloudFront
+"Request blocked", HTTP 403) without it. So the host runs these requests as `fetch()` inside its
+vr.fi WebView page (`SeatFlow.BuildFetchScript`, passed to `VrClient` as its transport), one at a
+time. On a 401/403 it clears cookies, reloads vr.fi (fresh session + token) and retries once; a long
+price-calendar run sees about one such 403 per ~60 requests. `VrSeats.Probe` still uses plain
+HTTPS and so now stops with the firewall message.
 
 ### Seat occupancy (the per-seat timeline)
 
-The wagon map needs a **sales session**, and creating one is **WAF-gated**, so this flow runs as
-JS inside the WebView page context (`SeatFlow.cs`), per consecutive sellable segment:
-`sales.createNewSalesSession → getSalesSession (legKey) → getWagonMapData → releaseSale`.
-It **never selects a seat** and **always releases** the session, so beyond the transient seat VR
-auto-holds on session creation (which `releaseSale` frees) nothing is reserved. Adjacent micro-hops
-that aren't separately sellable (e.g. HKI→PSL on an IC) are merged, so resolution = sellable
-city-pair segments. The bitmask reconstruction lives in `Seats/OccupancyMatrix.cs`. Runs are
-strictly sequential and paced; a stale session cookie is cleared + re-minted on any 401.
+Per consecutive sellable segment, the WebView page (`SeatFlow.BuildSegmentScript`) finds the train
+among the segment's direct options with `journey.searchJourney`, then reads its seats with the tRPC
+query `wagonMap.getWagonMapData`, keyed by the leg: `{departureStation, arrivalStation,
+departureTime, trainNumber, trainType, travelPartyIncludesWheelchair}`. Each place carries
+`bookable` (free on that segment). **No sales session is needed**: the site's own booking flow calls
+the same query with the same input, and outside a booking it gives the same seats (one fewer free
+per seat a booking holds). A sold-out train really does come back with every seat taken
+(searchJourney then shows `highestLegTrainFill: 100` and price 0). Nothing is created, held or
+released.
+
+Adjacent micro-hops that aren't separately sellable (e.g. HKI→PSL on an IC) are merged, so
+resolution = sellable city-pair segments. The bitmask reconstruction lives in
+`Seats/OccupancyMatrix.cs`. Runs are strictly sequential and paced, and any API failure stops the
+run with vr.fi's answer.
+
+For reference, the site's booking flow as captured in Dec 2026 (all tRPC): `sales.createNewSalesSession`
+(POST `{journeyOptionId}` → saleId) → `sales.getSalesSession {id, locale}` → batched
+`wagonMap.getWagonMapData` + `sales.createSeatChangeOffers {saleId, legIds, returnAllOptions}` (per
+product, not per seat) → `sales.selectSeats` (POST, picks a seat) → `sales.releaseSale` (POST
+`{saleId}`). Until late 2026 the app used that path through GraphQL persisted queries on `/api/v7`,
+which no longer exists.
 
 **Wagon-map view.** `getWagonMapData` carries no seat coordinates — only `coach.type`, `floor`,
 `logicalSection`, `number`, `position`. The real geometry lives in vr.fi's static floorplan SVGs
@@ -65,20 +86,22 @@ Prices are integer **cents** (`4250` = €42.50). Stations are short codes (`HKI
 Night cabins: add `"scope":"ONLY_BED_CABINS"` to the input.
 
 The **capture harness** (`VrSeats.Host`) is how the above was reverse-engineered: a WebView2
-browser that clears the WAF and logs every JSON response the page fetches. It's a discovery
-tool, not part of the runtime data path.
+browser that clears the WAF and logs every JSON response the page fetches (plus the status of any
+non-JSON answer from `vr.fi/api`, such as a firewall block). Since the WAF change its vr.fi page is
+also the runtime data path for journey searches.
 
 ## Projects
 
 - `src/VrSeats.Core` — all logic, no platform deps. `Vr/VrClient`, `Pricing/PriceCalendarService`, capture models.
-- `src/VrSeats.Probe` — console: prints a live price calendar.
-- `src/VrSeats.Host` — WebView2 capture harness (Windows) for discovering new APIs.
+- `src/VrSeats.Probe` — console price calendar over plain HTTPS; blocked by vr.fi's WAF since late 2026.
+- `src/VrSeats.Host` — the app (Windows, WebView2): seat map, price calendar, and the capture harness.
 - `tests/VrSeats.Core.Tests` — pure-logic unit tests.
 
 ## Run
 
 ```sh
-# Monthly price calendar (FROM TO DAYS START)
+# Monthly price calendar (FROM TO DAYS START) — plain HTTPS, now blocked by vr.fi's WAF;
+# use the host's "Price calendar" tab instead.
 dotnet run --project src/VrSeats.Probe -- HKI OL 30 2026-07-01
 
 # Seat-occupancy timeline UI: launch the host, use the "Build seat timeline" bar.
@@ -90,7 +113,7 @@ dotnet run --project src/VrSeats.Host
 # headless validation of the seat timeline (writes an ASCII chart to the capture folder):
 #   VrSeats.Host occupancy HKI OL 2026-07-16 [TRAIN]
 
-# manual live smoke check for VR seat-map flow (PowerShell):
-# runs occupancy, then verifies latest capture has non-null wagonMapData with seat markers
-powershell -ExecutionPolicy Bypass -File scripts/vr-live-smoke.ps1 -From HKI -To TPE -Date 2026-07-27 -Train 35
+# manual live smoke check for VR seat-map flow (PowerShell; close the app window when it's done):
+# runs occupancy, then verifies the latest capture has wagon maps with free seats and no sales.* calls
+powershell -ExecutionPolicy Bypass -File scripts/vr-live-smoke.ps1 -From HKI -To TPE   # date: 2 weeks ahead
 ```

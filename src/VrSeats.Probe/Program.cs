@@ -42,7 +42,19 @@ var progress = new Progress<PriceCalendarService.DayResult>(r =>
 });
 
 var sw = System.Diagnostics.Stopwatch.StartNew();
-var calendar = await svc.BuildAsync(from, to, start, end, scope, filter.AsPredicate(), progress);
+PriceCalendar calendar;
+try
+{
+    calendar = await svc.BuildAsync(from, to, start, end, scope, filter.AsPredicate(), progress);
+}
+catch (VrHttpException ex)
+{
+    // Since late 2026 vr.fi's firewall blocks searchJourney from plain HTTP clients.
+    Console.WriteLine($"\n{ex.Message}");
+    if (ex.BlockedByFirewall)
+        Console.WriteLine("Use the price calendar in VrSeats.Host instead: it fetches through its vr.fi browser page.");
+    return 2;
+}
 sw.Stop();
 Console.WriteLine($"\rDone in {sw.Elapsed.TotalSeconds:F1}s.{new string(' ', 24)}\n");
 
@@ -79,6 +91,7 @@ if (cheapest != null)
             Console.WriteLine($"    {o.DepartureTime:HH:mm}->{o.ArrivalTime:HH:mm} {(o.IsDirect ? "direct " : $"{o.Legs.Count} legs")}  {o.Duration:hh\\:mm}h  {o.TotalPrice:0.00} EUR");
     }
 }
+return 0;
 
 static ScheduleFilter WithWindow(ScheduleFilter f, string spec, bool dep)
 {
